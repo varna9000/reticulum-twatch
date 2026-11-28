@@ -1,5 +1,18 @@
 # Reticulum Watch — MicroPython Firmware for LilyGO T-Watch Ultra & T-Watch-S3
 
+<p align="center">
+  <img src="images/IMG_4569%20Large%20Medium.jpeg" width="200" alt="T-Watch Ultra preview 1" />
+  <img src="images/IMG_4570%20Large%20Medium.jpeg" width="200" alt="T-Watch Ultra preview 2" />
+  <img src="images/IMG_4571%20Large%20Medium.jpeg" width="200" alt="T-Watch Ultra preview 3" />
+  <img src="images/IMG_4572%20Large%20Medium.jpeg" width="200" alt="T-Watch Ultra preview 4" />
+</p>
+<p align="center">
+  <img src="images/IMG_4573%20Large%20Medium.jpeg" width="200" alt="T-Watch Ultra preview 5" />
+  <img src="images/IMG_4574%20Large%20Medium.jpeg" width="200" alt="T-Watch Ultra preview 6" />
+  <img src="images/IMG_4575%20Large%20Medium.jpeg" width="200" alt="T-Watch Ultra preview 7" />
+  <img src="images/IMG_4576%20Large%20Medium.jpeg" width="200" alt="T-Watch Ultra preview 8" />
+</p>
+
 Hybrid **BLE RNode KISS Bridge + Standalone µReticulum Ping/Alert Watch** built on top of [`uP-reticulum`](../uP-reticulum) for:
 
 | Board | `--board` flag | Display | PSRAM / MicroPython Build | Sensors / Clock |

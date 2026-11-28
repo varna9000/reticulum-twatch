@@ -1,0 +1,26 @@
+# Python / MicroPython build artifacts
+__pycache__/
+*.pyc
+*.pyo
+*.mpy
+
+# OS / editor / local agent tooling
+.DS_Store
+.agents/
+.vscode/
+.idea/
+.superpowers/
+
+# Virtual environments & local secrets/state
+.env
+venv/
+.venv/
+rns/
+watch_identity
+watch_prefs.json
+board_id.py
+
+# Binary firmware blobs (download/build separately)
+tools/firmware/*.bin
+tools/firmware/*.fw
+*.log

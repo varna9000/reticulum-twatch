@@ -25,7 +25,30 @@ The watch acts as a **2-port Layer-2 hub** sharing the single SX1262 LoRa radio:
 - **PWR short press:** Wake / sleep display (drops CPU to 80 MHz while screen is off).
 - **BOOT short / long press (Ultra only):** Wake/sleep or manually broadcast a LoRa announce.
 
-## Deploying
+## Configuring LoRa Parameters
+
+The firmware ships with EU868 defaults (`868.8 MHz`, SF8, BW 125 kHz, CR 5, 14 dBm). You can change them in two ways:
+
+1. **Over BLE from your phone app (Recommended — no USB needed):**
+   - Connect **ReticaMsgr**, Sideband, Columba, or MeshChat to **`RNode TWatch`** over BLE with your desired frequency, bandwidth, spreading factor, coding rate, and TX power.
+   - As soon as the app configures the RNode radio, the watch applies the settings live to the SX1262 and **persists them to `/rns/watch_prefs.json`**.
+   - On every subsequent reboot (including standalone use without a phone), the watch automatically loads those saved LoRa parameters.
+2. **Directly in `config.py` over USB:**
+   - `config.py` lives on the writable LittleFS2 filesystem, so you can edit `LORA_PARAMS` (along with `WATCH_NAME`, `BLE_NAME`, `TZ_OFFSET_HOURS`, and screen sleep timeouts) in [`firmware/config.py`](firmware/config.py) and upload it via `tools/deploy.py put` or `mpremote`.
+
+## Quick Flash (Prebuilt Releases)
+
+Download the matching 4 MiB image from [**Releases**](https://github.com/varna9000/reticulum-twatch/releases) (includes MicroPython v1.29.0 + `uP-reticulum` + watch firmware):
+
+```bash
+# LilyGO T-Watch Ultra (Quad PSRAM):
+esptool --chip esp32s3 --port /dev/cu.usbmodem1101 --baud 460800 write-flash 0x0 twatch_ultra_firmware.bin
+
+# LilyGO T-Watch-S3 SX1262 (Octal PSRAM):
+esptool --chip esp32s3 --port /dev/cu.usbmodem1101 --baud 460800 write-flash 0x0 twatch_s3_firmware.bin
+```
+
+## Deploying from Source
 
 Clone with submodules (`vendor/uP-reticulum` tracks [`micropython-reticulum`](https://github.com/varna9000/micropython-reticulum)):
 
@@ -42,5 +65,3 @@ chmod +x tools/deploy_all.sh
 ./tools/deploy_all.sh --board twatch_s3 --with-deps   # first time
 ./tools/deploy_all.sh --board twatch_s3               # firmware-only update
 ```
-
-Edit [`firmware/config.py`](firmware/config.py) to customize `WATCH_NAME`, `BLE_NAME`, default `LORA_PARAMS` (EU868 `868.8 MHz`, SF8, BW 125 kHz, CR 5 by default), and screen sleep timeouts.

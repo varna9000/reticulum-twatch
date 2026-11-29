@@ -28,6 +28,7 @@ class BMA423:
         self.addr = addr
         self.irq = Pin(int_pin, Pin.IN) if int_pin is not None else None
         self.ready = False
+        self._suspended = False
         self._buf1 = bytearray(1)
         self._buf6 = bytearray(6)
 
@@ -67,6 +68,7 @@ class BMA423:
             self._w8(_REG_ACC_RANGE, 0x01)
             time.sleep_ms(5)
             cid = self._r8(_REG_CHIP_ID)
+            self._suspended = False
             self.reset_wake_state()
             self.ready = True
             print("BMA423: wrist-raise active (chip 0x%02x)" % cid)
@@ -76,8 +78,31 @@ class BMA423:
             self.disable()
             return False
 
+    def suspend(self):
+        """Put BMA423 into suspend (~3 uA) while screen is awake."""
+        if self.ready and not self._suspended:
+            try:
+                self._w8(_REG_PWR_CTRL, 0x00)
+                self._w8(_REG_PWR_CONF, 0x01)
+                self._suspended = True
+            except OSError:
+                pass
+
+    def resume(self):
+        """Resume 12.5 Hz low-power accelerometer when entering sleep."""
+        if self.ready and self._suspended:
+            try:
+                self._w8(_REG_PWR_CONF, 0x00)
+                time.sleep_ms(2)
+                self._w8(_REG_PWR_CTRL, 0x04)
+                self._suspended = False
+                self.reset_wake_state()
+            except OSError:
+                pass
+
     def disable(self):
         self.ready = False
+        self._suspended = False
         try:
             self._w8(_REG_PWR_CTRL, 0x00)
             self._w8(_REG_PWR_CONF, 0x01)  # Advanced power save / suspend (~3 uA)
@@ -103,7 +128,7 @@ class BMA423:
 
     def poll_wrist_wake(self):
         """Return True on a natural smartwatch raise-to-look gesture."""
-        if not self.ready:
+        if not self.ready or self._suspended:
             return False
         acc = self._read_acc_4096()
         if acc is None:

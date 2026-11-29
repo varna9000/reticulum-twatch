@@ -248,9 +248,10 @@ class TestMultiBoardSupport(unittest.TestCase):
         st.add_alert("deadbeef01", "Ping", "Hello S3")
 
         ui = WatchUI(_MockBoard(), st)
+        self.assertEqual(ui.num_faces, 5)
         for theme in ("fallout", "oblivion", "classic"):
             st.theme = theme
-            for face in range(4):
+            for face in range(5):
                 ui.face = face
                 ui.render()
 
@@ -267,14 +268,17 @@ class TestMultiBoardSupport(unittest.TestCase):
         ui.render()
         st.pairing_pin = None
 
-        # Ensure Settings tap map has no gps_sync on S3
-        self.assertEqual(ui.handle_settings_tap(120, 50), "toggle_theme")
-        self.assertEqual(ui.handle_settings_tap(60, 90), "toggle_haptics")
-        self.assertEqual(ui.handle_settings_tap(180, 90), "toggle_chimes")
-        self.assertEqual(ui.handle_settings_tap(60, 140), "toggle_wrist")
-        self.assertEqual(ui.handle_settings_tap(180, 140), "cycle_brightness")
-        self.assertEqual(ui.handle_settings_tap(60, 185), "announce")
-        self.assertEqual(ui.handle_settings_tap(180, 185), "announce")
+        # Ensure Settings tap maps cover face 3 (CFG) & face 4 (PWR) with no gps_sync on S3
+        ui.face = 3
+        self.assertEqual(ui.handle_settings_tap(120, 55), "toggle_theme")
+        self.assertEqual(ui.handle_settings_tap(60, 115), "toggle_haptics")
+        self.assertEqual(ui.handle_settings_tap(180, 115), "toggle_chimes")
+        self.assertEqual(ui.handle_settings_tap(120, 180), "cycle_brightness")
+        ui.face = 4
+        self.assertEqual(ui.handle_settings_tap(60, 60), "toggle_ble")
+        self.assertEqual(ui.handle_settings_tap(180, 60), "toggle_wrist")
+        self.assertEqual(ui.handle_settings_tap(120, 130), "announce")
+        self.assertIsNone(ui.handle_settings_tap(120, 190))
 
 
 if __name__ == "__main__":

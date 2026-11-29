@@ -58,9 +58,53 @@ class TWatchUltra:
         self.display = None
         self.touch = None
         self.boot_btn = None
+        self._pmu_irq_pin = None
+        self._pmu_irq_pending = False
+        self._wake_cb = None
         self._boot_last = 1
         self._boot_down_ms = 0
+        self._boot_last_edge_ms = 0
+        self._boot_pressed = False
+        self._boot_event = None
+        self._boot_irq_ok = False
         self._drv_enabled = False
+
+    def _on_pmu_irq(self, pin):
+        self._pmu_irq_pending = True
+        cb = self._wake_cb
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def _on_boot_irq(self, pin):
+        v = pin.value()
+        now = time.ticks_ms()
+        # 40 ms debounce to reject mechanical switch chatter
+        if time.ticks_diff(now, self._boot_last_edge_ms) < 40:
+            return
+        self._boot_last_edge_ms = now
+        if v == 0:
+            if not self._boot_pressed:
+                self._boot_down_ms = now
+                self._boot_pressed = True
+        elif self._boot_pressed:
+            self._boot_pressed = False
+            dur = time.ticks_diff(now, self._boot_down_ms)
+            self._boot_event = "boot_long" if dur >= 800 else "boot_short"
+        cb = self._wake_cb
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def set_wake_callback(self, cb):
+        """Register an ISR-safe wakeup callback (e.g. ThreadSafeFlag.set) for buttons & IMU."""
+        self._wake_cb = cb
+        if self.imu is not None and hasattr(self.imu, "set_wake_callback"):
+            self.imu.set_wake_callback(cb)
 
     def init(self, init_display=True, init_touch=True):
         # 1. Deselect all devices on shared SPI1 bus before powering rails
@@ -90,18 +134,33 @@ class TWatchUltra:
         self.sync_system_clock_from_rtc()
 
         # 6. Haptic driver (DRV2605) & Speaker (MAX98357A) & IMU (BHI260AP)
+        # Gate DRV2605 off immediately after probe; powered on-demand only inside buzz()
         try:
             self.drv = DRV2605(self.i2c)
             self.drv.init()
-            self._drv_enabled = True
+            self.drv.standby()
+            self.io.write(PIN_DRV_EN, 0)
+            self._drv_enabled = False
         except OSError:
             self.drv = None
+            self.io.write(PIN_DRV_EN, 0)
+            self._drv_enabled = False
         self.speaker = Speaker(self.pmu)
         self.imu = BHI260AP(self.i2c, self.pmu)
 
-        # 7. BOOT button (GPIO0, active low)
+        # 7. Hardware IRQs for AXP2101 POK (GPIO7, active low) & BOOT button (GPIO0, active low)
+        self._pmu_irq_pin = Pin(PIN_PMU_IRQ, Pin.IN, Pin.PULL_UP)
+        try:
+            self._pmu_irq_pin.irq(trigger=Pin.IRQ_FALLING, handler=self._on_pmu_irq)
+        except Exception:
+            pass
         self.boot_btn = Pin(PIN_BOOT_BTN, Pin.IN, Pin.PULL_UP)
         self._boot_last = self.boot_btn.value()
+        try:
+            self.boot_btn.irq(trigger=Pin.IRQ_FALLING | Pin.IRQ_RISING, handler=self._on_boot_irq)
+            self._boot_irq_ok = True
+        except Exception:
+            self._boot_irq_ok = False
 
         # 8. CO5300 AMOLED display
         if init_display:
@@ -130,29 +189,106 @@ class TWatchUltra:
         self.rtc.datetime((yr, mo, dy, wd, hr, mn, sc))
         RTC().datetime((yr, mo, dy, wd, hr, mn, sc, 0))
 
-    def enter_sleep_hw(self):
-        """Gate off touch panel and haptic driver while AMOLED is asleep (~3 mA saved)."""
+    def enter_sleep_hw(self, wrist_wake=False, gnss_active=False):
+        """Put all non-essential T-Watch Ultra peripherals into deep sleep / powered off."""
+        # 1. Reset CST9217 touch state & hold in hardware reset (keep ALDO2 ON to avoid I2C/back-feed)
+        if self.touch is not None:
+            self.touch.reset_state()
+
+        # 2. Gate off DRV2605 haptic driver (standby + EN=0 -> 0 uA)
+        if self._drv_enabled and self.drv is not None:
+            try:
+                self.drv.standby()
+            except OSError:
+                pass
         if self.io is not None:
             try:
-                # Hold CST9217 touch in reset & disable DRV2605 haptic EN
                 self.io.write(PIN_TOUCH_RST, 0)
                 self.io.write(PIN_DRV_EN, 0)
-                self._drv_enabled = False
+            except OSError:
+                pass
+        self._drv_enabled = False
+
+        # 3. Resume batched BHI260AP only if wrist-raise wake is enabled
+        keep_imu = False
+        if wrist_wake and self.imu is not None and self.imu.ready:
+            self.imu.resume()
+            self.imu.reset_wake_state()
+            keep_imu = True
+        elif not wrist_wake and self.imu is not None and self.imu.ready:
+            # ALDO4 is about to be cut; mark firmware unloaded so ready stays accurate
+            self.imu.disable()
+
+        # 4. Minimize AXP2101 ADCs (VBAT only) & guarantee all unused LDOs are OFF
+        if self.pmu is not None:
+            try:
+                self.pmu.set_sleep_adcs(True)
+                self.pmu.ensure_ultra_sleep_rails(keep_imu=keep_imu, keep_gnss=gnss_active)
             except OSError:
                 pass
 
     def exit_sleep_hw(self):
-        """Restore touch panel and haptic driver on screen wake."""
-        if self.io is not None:
+        """Restore active ADCs, release CST9217 touch reset, and suspend IMU while screen is awake."""
+        if self.pmu is not None:
             try:
-                self.io.write(PIN_DRV_EN, 1)
-                self.io.write(PIN_TOUCH_RST, 1)
-                time.sleep_ms(35)
-                if self.drv is not None:
-                    self.drv.init()
-                self._drv_enabled = True
+                self.pmu.set_sleep_adcs(False)
             except OSError:
                 pass
+
+        # Suspend BHI260AP while screen is awake (~20 uA, keeps RAM firmware loaded)
+        if self.imu is not None and self.imu.ready:
+            self.imu.suspend()
+
+        # Release CST9217 from reset (boot time overlaps CO5300.wake delay)
+        if self.io is not None:
+            try:
+                self.io.write(PIN_TOUCH_RST, 1)
+            except OSError:
+                pass
+        if self.touch is not None:
+            self.touch.reset_state()
+
+    def configure_lightsleep_wake(self, lora_dio1_pin=None, wrist_wake=False):
+        """Configure ESP32-S3 RTC GPIO wakeup sources for hardware machine.lightsleep().
+
+        Wakes immediately on:
+        - PWR button (GPIO7 PMU_IRQ, active LOW via EXT0)
+        - LoRa SX1262 RX (GPIO14 DIO1, active HIGH via EXT1)
+        - BHI260AP IMU FIFO (GPIO8 INT, active HIGH via EXT1 when wrist_wake=True)
+        - BOOT button (GPIO0, active LOW via wake_on_gpio if supported)
+        """
+        try:
+            import esp32
+        except ImportError:
+            return False
+
+        ok = False
+        try:
+            if self._pmu_irq_pin is not None and hasattr(esp32, "wake_on_ext0"):
+                esp32.wake_on_ext0(pin=self._pmu_irq_pin, level=esp32.WAKEUP_ALL_LOW)
+                ok = True
+        except Exception:
+            pass
+
+        try:
+            high_pins = []
+            if lora_dio1_pin is not None:
+                high_pins.append(lora_dio1_pin)
+            if wrist_wake and self.imu is not None and self.imu.ready:
+                high_pins.append(self.imu.irq)
+            if high_pins and hasattr(esp32, "wake_on_ext1"):
+                esp32.wake_on_ext1(pins=tuple(high_pins), level=esp32.WAKEUP_ANY_HIGH)
+                ok = True
+        except Exception:
+            pass
+
+        try:
+            if self.boot_btn is not None and hasattr(esp32, "wake_on_gpio"):
+                esp32.wake_on_gpio((self.boot_btn,), esp32.WAKEUP_ALL_LOW)
+        except Exception:
+            pass
+
+        return ok
 
     def buzz(self, effect=FX_STRONG_CLICK):
         if self.drv is not None:
@@ -172,23 +308,39 @@ class TWatchUltra:
     def buzz_click(self):
         self.buzz(FX_SHARP_CLICK)
 
-    def poll_button(self):
-        """Return 'pwr_short', 'pwr_long', 'boot_short', 'boot_long', or None."""
-        ev = self.pmu.poll_pwr_button()
-        if ev == "short":
-            return "pwr_short"
-        if ev == "long":
-            return "pwr_long"
+    def poll_button(self, force_pmu=False):
+        """Return 'pwr_short', 'pwr_long', 'boot_short', 'boot_long', or None.
 
-        val = self.boot_btn.value()
-        now = time.ticks_ms()
-        if self._boot_last == 1 and val == 0:
-            self._boot_down_ms = now
-        elif self._boot_last == 0 and val == 1:
-            dur = time.ticks_diff(now, self._boot_down_ms)
+        Gates AXP2101 I2C reads on PMU_IRQ (GPIO7) when idle, with optional force_pmu
+        safety check, and returns ISR-latched BOOT press/release events immediately.
+        """
+        if self._boot_event is not None:
+            ev = self._boot_event
+            self._boot_event = None
+            self._boot_last = self.boot_btn.value()
+            return ev
+
+        if force_pmu or self._pmu_irq_pending or self._pmu_irq_pin is None or self._pmu_irq_pin.value() == 0:
+            self._pmu_irq_pending = False
+            ev = self.pmu.poll_pwr_button()
+            if ev == "short":
+                return "pwr_short"
+            if ev == "long":
+                return "pwr_long"
+
+        # Only run polling fallback if hardware BOOT IRQ is unavailable
+        if not self._boot_irq_ok:
+            val = self.boot_btn.value()
+            now = time.ticks_ms()
+            if self._boot_last == 1 and val == 0:
+                self._boot_down_ms = now
+                self._boot_pressed = True
+            elif self._boot_last == 0 and val == 1:
+                self._boot_pressed = False
+                dur = time.ticks_diff(now, self._boot_down_ms)
+                self._boot_last = val
+                return "boot_long" if dur >= 800 else "boot_short"
             self._boot_last = val
-            return "boot_long" if dur >= 800 else "boot_short"
-        self._boot_last = val
         return None
 
     def lora_board_config(self):

@@ -24,22 +24,21 @@ class ST7789:
         dc=38,
         rst=None,
         bl=45,
-        baudrate=40_000_000,
+        baudrate=26_000_000,
     ):
         self.width = WIDTH
         self.height = HEIGHT
+        self._spi_bus = spi_bus
+        self._sck_pin = sck
+        self._mosi_pin = mosi
+        self._baudrate = baudrate
         self._cs = Pin(cs, Pin.OUT, value=1)
         self._dc = Pin(dc, Pin.OUT, value=1)
         self._rst = Pin(rst, Pin.OUT, value=1) if rst is not None else None
+        self._bl_pin = bl
         self._bl_pwm = PWM(Pin(bl), freq=1000, duty_u16=0) if bl is not None else None
-        self._spi = SPI(
-            spi_bus,
-            baudrate=baudrate,
-            polarity=0,
-            phase=0,
-            sck=Pin(sck),
-            mosi=Pin(mosi),
-        )
+        self._spi = None
+        self._init_spi()
         # 240x240x2 = 115,200 bytes (lives in 8 MB OPI PSRAM)
         self.buf = bytearray(WIDTH * HEIGHT * 2)
         self.fb = framebuf.FrameBuffer(self.buf, WIDTH, HEIGHT, framebuf.RGB565)
@@ -48,6 +47,28 @@ class ST7789:
         self._win = bytearray(4)
         self._asleep = False
         self._brightness = 180
+
+    def _init_spi(self):
+        if self._spi is None:
+            # CRITICAL on ESP32-S3 SPIRAM_OCT: pass miso=None so SPI(2) does NOT default
+            # MISO to GPIO37 (which is reserved for Octal PSRAM SPIDQS and causes a crash/black screen!)
+            self._spi = SPI(
+                self._spi_bus,
+                baudrate=self._baudrate,
+                polarity=0,
+                phase=0,
+                sck=Pin(self._sck_pin),
+                mosi=Pin(self._mosi_pin),
+                miso=None,
+            )
+
+    def _deinit_spi(self):
+        if self._spi is not None:
+            try:
+                self._spi.deinit()
+            except Exception:
+                pass
+            self._spi = None
 
     def _cmd(self, cmd, data=None):
         self._cmd1[0] = cmd
@@ -90,18 +111,31 @@ class ST7789:
         if not self._asleep:
             if self._bl_pwm is not None:
                 self._bl_pwm.duty_u16(0)
+                try:
+                    self._bl_pwm.deinit()
+                except Exception:
+                    pass
+                self._bl_pwm = None
+                if self._bl_pin is not None:
+                    Pin(self._bl_pin, Pin.OUT, value=0)
+            self._init_spi()
             self._cmd(0x28)  # DISPOFF
             time.sleep_ms(10)
             self._cmd(0x10)  # SLPIN
             time.sleep_ms(50)
+            # Gate off ESP32-S3 SPI2 peripheral clock while panel is asleep
+            self._deinit_spi()
             self._asleep = True
 
     def wake(self):
         if self._asleep:
+            self._init_spi()
             self._cmd(0x11)  # SLPOUT
             time.sleep_ms(120)
             self._cmd(0x29)  # DISPON
             time.sleep_ms(20)
+            if self._bl_pwm is None and self._bl_pin is not None:
+                self._bl_pwm = PWM(Pin(self._bl_pin), freq=1000, duty_u16=0)
             self._asleep = False
             self.set_brightness(self._brightness)
 
@@ -120,6 +154,8 @@ class ST7789:
 
     def flush(self):
         """Push the entire 240x240 framebuffer to the ST7789."""
+        if self._asleep or self._spi is None:
+            return
         self._set_window(0, 0, WIDTH - 1, HEIGHT - 1)
         self._cmd1[0] = 0x2C
         self._cs.value(0)
@@ -131,6 +167,8 @@ class ST7789:
 
     def flush_rect(self, x, y, w, h):
         """Push a rectangular region to the ST7789."""
+        if self._asleep or self._spi is None:
+            return
         x0 = max(0, int(x))
         y0 = max(0, int(y))
         x1 = min(WIDTH - 1, x0 + int(w) - 1)

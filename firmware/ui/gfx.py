@@ -6,6 +6,7 @@ from ui.colors import (
     BLACK, WHITE, RED, GREEN, BLUE, CYAN, AMBER, GRAY, DGRAY,
     ICE, TEAL, DIM_HUD, OB_AMBER,
     PIP_HI, PIP_BRIGHT, PIP_MID, PIP_DARK, PIP_BG, PIP_WARN, PIP_RAD,
+    CL_WHITE, CL_SILVER, CL_SLATE, CL_HAIR, CL_CYAN, CL_GREEN, CL_GOLD, CL_RED,
 )
 
 # Reusable 8x8 scratch buffer for scaled bitmap text rendering
@@ -222,15 +223,16 @@ def draw_scanlines(fb, x, y, w, h, step=6):
 
 
 def draw_pip_tabs(fb, active_idx, ble_on=False):
-    """Draw Pip-Boy 3000 top tab bar strictly inside top safe band (x=62..348, y=24..60)."""
-    tabs = ("STAT", "RF", "MSG", "CFG")
+    """Draw Pip-Boy 3000 5-tab bar strictly inside top safe band (x=62..348, y=24..60)."""
+    tabs = ("CLK", "RF", "MSG", "CFG", "PWR")
+    widths = (56, 42, 56, 56, 56)
     tx = 64
     y_line = 58
     fb.hline(62, y_line, 286, PIP_MID)
     fb.hline(62, y_line + 1, 286, PIP_MID)
-    widths = (78, 56, 68, 68)
     for i, label in enumerate(tabs):
         tw = widths[i]
+        pad_x = (tw - len(label) * 16) // 2
         if i == active_idx:
             # Subtle CRT glow fill + Vault-Tec gold active tab text inside raised notch
             fb.fill_rect(tx + 1, 27, tw - 2, y_line - 27, PIP_BG)
@@ -239,9 +241,9 @@ def draw_pip_tabs(fb, active_idx, ble_on=False):
             fb.vline(tx + tw - 1, 26, y_line - 26, PIP_BRIGHT)
             fb.hline(tx + 1, y_line, tw - 2, BLACK)
             fb.hline(tx + 1, y_line + 1, tw - 2, BLACK)
-            draw_text(fb, label, tx + 8, 34, PIP_WARN, 2)
+            draw_text(fb, label, tx + pad_x, 34, PIP_WARN, 2)
         else:
-            draw_text(fb, label, tx + 8, 34, PIP_MID, 2)
+            draw_text(fb, label, tx + pad_x, 34, PIP_MID, 2)
         tx += tw + 4
 
 
@@ -260,6 +262,32 @@ def draw_bolt(fb, x, y, color=BLACK):
     fb.line(x + 6, y + 7, x + 2, y + 13, color)
 
 
+def draw_bt_icon(fb, x, y, color=CL_CYAN, slashed=False, slash_col=None):
+    """Draw a crisp 12x18 Bluetooth rune icon at (x, y); optional diagonal slash when OFF."""
+    # 2px vertical spine
+    fb.vline(x + 5, y, 18, color)
+    fb.vline(x + 6, y, 18, color)
+    # Upper right triangle
+    fb.line(x + 6, y, x + 11, y + 5, color)
+    fb.line(x + 6, y + 1, x + 10, y + 5, color)
+    fb.line(x + 11, y + 5, x + 6, y + 9, color)
+    fb.line(x + 10, y + 5, x + 6, y + 8, color)
+    # Lower right triangle
+    fb.line(x + 6, y + 8, x + 11, y + 13, color)
+    fb.line(x + 6, y + 9, x + 10, y + 13, color)
+    fb.line(x + 11, y + 13, x + 6, y + 17, color)
+    fb.line(x + 10, y + 13, x + 6, y + 16, color)
+    # Left crossing tails
+    fb.line(x + 1, y + 4, x + 5, y + 8, color)
+    fb.line(x + 1, y + 5, x + 5, y + 9, color)
+    fb.line(x + 1, y + 13, x + 5, y + 9, color)
+    fb.line(x + 1, y + 12, x + 5, y + 8, color)
+    if slashed:
+        sc = slash_col if slash_col is not None else color
+        fb.line(x, y + 1, x + 12, y + 16, sc)
+        fb.line(x, y + 2, x + 12, y + 17, sc)
+
+
 def draw_battery(fb, x, y, pct, charging=False, usb_power=False):
     plugged = charging or usb_power
     col = AMBER if plugged else (RED if pct < 20 else GREEN)
@@ -272,7 +300,102 @@ def draw_battery(fb, x, y, pct, charging=False, usb_power=False):
     draw_text(fb, "%d%%" % pct, x + 44, y + 4, AMBER if plugged else WHITE, 2)
 
 
-def draw_signal_bars(fb, x, y, rssi):
+def draw_oct_dot(fb, cx, cy, r, col):
+    """Draw a clean octagonal dot centered at (cx, cy) with radius r."""
+    fb.fill_rect(cx - r + 1, cy - r, 2 * r - 2, 2 * r, col)
+    fb.fill_rect(cx - r, cy - r + 1, 2 * r, 2 * r - 2, col)
+
+
+def draw_chamfer_card(fb, x, y, w, h, bg, border=None, cut=2):
+    """Draw a 45-degree chamfered card/frame using integer framebuf primitives."""
+    fb.fill_rect(x + cut, y, w - 2 * cut, h, bg)
+    fb.fill_rect(x, y + cut, w, h - 2 * cut, bg)
+    for i in range(1, cut):
+        fb.hline(x + cut - i, y + i, w - 2 * (cut - i), bg)
+        fb.hline(x + cut - i, y + h - 1 - i, w - 2 * (cut - i), bg)
+    if border is None:
+        return
+    x2, y2 = x + w - 1, y + h - 1
+    fb.hline(x + cut, y, w - 2 * cut, border)
+    fb.hline(x + cut, y2, w - 2 * cut, border)
+    fb.vline(x, y + cut, h - 2 * cut, border)
+    fb.vline(x2, y + cut, h - 2 * cut, border)
+    fb.line(x, y + cut, x + cut, y, border)
+    fb.line(x2 - cut, y, x2, y + cut, border)
+    fb.line(x, y2 - cut, x + cut, y2, border)
+    fb.line(x2 - cut, y2, x2, y2 - cut, border)
+
+
+def _draw_hseg(fb, x, y, length, t, col):
+    bevel = 3
+    fb.fill_rect(x + bevel, y, length - 2 * bevel, t, col)
+    for i in range(1, bevel + 1):
+        fb.fill_rect(x + bevel - i, y + i, length - 2 * (bevel - i), t - 2 * i, col)
+
+
+def _draw_vseg(fb, x, y, length, t, col):
+    bevel = 3
+    fb.fill_rect(x, y + bevel, t, length - 2 * bevel, col)
+    for i in range(1, bevel + 1):
+        fb.fill_rect(x + i, y + bevel - i, t - 2 * i, length - 2 * (bevel - i), col)
+
+
+def draw_classic_digit(fb, ch, x, y, w=72, h=132, t=13, col=CL_WHITE):
+    """Draw a 45-degree chamfered horological 7-segment digit."""
+    mask = _SEG_MAP.get(ch, 0)
+    if not mask:
+        return
+    half = h // 2
+    g = 3
+    hlen = w - 2 * g
+    vlen = half - g - 1
+    if mask & 0x01:
+        _draw_hseg(fb, x + g, y, hlen, t, col)
+    if mask & 0x02:
+        _draw_vseg(fb, x + w - t, y + g, vlen, t, col)
+    if mask & 0x04:
+        _draw_vseg(fb, x + w - t, y + half + 1, vlen, t, col)
+    if mask & 0x08:
+        _draw_hseg(fb, x + g, y + h - t, hlen, t, col)
+    if mask & 0x10:
+        _draw_vseg(fb, x, y + half + 1, vlen, t, col)
+    if mask & 0x20:
+        _draw_vseg(fb, x, y + g, vlen, t, col)
+    if mask & 0x40:
+        _draw_hseg(fb, x + g, y + half - t // 2, hlen, t, col)
+
+
+def draw_classic_clock(fb, hhmm, x, y, digit_col=CL_WHITE, colon_col=CL_CYAN, sec_pulse=True):
+    """Draw Minimalist Classic 72x132 chamfered HH:MM hero clock with pulsing octagonal colon."""
+    w, h, t = 72, 132, 13
+    cx = x
+    for i, ch in enumerate(hhmm):
+        if ch == ":":
+            c = colon_col if sec_pulse else CL_SLATE
+            draw_oct_dot(fb, cx + 20, y + 42, 5, c)
+            draw_oct_dot(fb, cx + 20, y + 90, 5, c)
+            cx += 40
+        else:
+            draw_classic_digit(fb, ch, cx, y, w, h, t, digit_col)
+            cx += w if i == 1 else (w + 13)
+
+
+def draw_battery_slim(fb, x, y, pct, charging=False, usb_power=False,
+                      frame_col=CL_SLATE, fill_norm=CL_GREEN, text_col=CL_SILVER, chg_col=CL_GOLD):
+    """Draw sleek chamfered battery gauge + right-aligned percentage for minimalist headers."""
+    plugged = charging or usb_power
+    col = chg_col if plugged else (CL_RED if pct < 20 else fill_norm)
+    fc = chg_col if plugged else frame_col
+    draw_chamfer_card(fb, x, y + 2, 36, 18, BLACK, fc, 2)
+    fb.fill_rect(x + 36, y + 6, 3, 10, fc)
+    fill_w = max(2, int((30 * max(0, min(100, pct))) / 100))
+    fb.fill_rect(x + 3, y + 5, fill_w, 12, col)
+    if plugged:
+        draw_bolt(fb, x + 13, y + 4, BLACK)
+    draw_text(fb, "%3d%%" % pct, x + 44, y + 3, chg_col if plugged else text_col, 2)
+
+
+def draw_signal_bars(fb, x, y, rssi, off_col=DGRAY, green_col=GREEN, amber_col=AMBER, red_col=RED):
     """Draw 4-bar LoRa signal strength indicator from RSSI dBm."""
     if rssi is None:
         bars = 0
@@ -284,12 +407,12 @@ def draw_signal_bars(fb, x, y, rssi):
         bars = 2
     else:
         bars = 1
-    col = GREEN if bars >= 3 else (AMBER if bars == 2 else (RED if bars == 1 else DGRAY))
+    col = green_col if bars >= 3 else (amber_col if bars == 2 else (red_col if bars == 1 else off_col))
     for i in range(4):
         bh = 6 + i * 5
         bx = x + i * 9
         by = y + (22 - bh)
-        fb.fill_rect(bx, by, 6, bh, col if i < bars else DGRAY)
+        fb.fill_rect(bx, by, 6, bh, col if i < bars else off_col)
 
 
 def draw_page_dots(fb, active_idx, total=3, cy=484, width=410, active_col=CYAN, inactive_col=GRAY):
@@ -301,6 +424,20 @@ def draw_page_dots(fb, active_idx, total=3, cy=484, width=410, active_col=CYAN, 
             fb.fill_rect(cx - 5, cy - 5, 10, 10, active_col)
         else:
             fb.rect(cx - 4, cy - 4, 8, 8, inactive_col)
+
+
+def draw_page_dots_capsule(fb, active_idx, total=5, cy=476, width=410, active_col=CL_CYAN, inactive_col=CL_SLATE):
+    """Draw sleek capsule active page indicator with subtle octagonal inactive dots."""
+    spacing = 22
+    start_x = (width - (total - 1) * spacing) // 2
+    for i in range(total):
+        cx = start_x + i * spacing
+        if i == active_idx:
+            fb.fill_rect(cx - 7, cy - 3, 14, 6, active_col)
+            fb.vline(cx - 8, cy - 2, 4, active_col)
+            fb.vline(cx + 7, cy - 2, 4, active_col)
+        else:
+            draw_oct_dot(fb, cx, cy, 3, inactive_col)
 
 
 def draw_sparkline(fb, x, y, w, h, values, min_v=-130, max_v=-45, mono_col=None, border_col=DGRAY):

@@ -68,6 +68,19 @@ class WatchApp:
         self._screen_dimmed = False
         self._last_activity_ms = time.ticks_ms()
         self._ble_time_synced = False
+        self._wake_flag = asyncio.ThreadSafeFlag() if hasattr(asyncio, "ThreadSafeFlag") else None
+
+    def _signal_wake(self):
+        if self._wake_flag is not None:
+            self._wake_flag.set()
+
+    def _refresh_battery(self):
+        self.state.bat_pct = self.board.pmu.battery_percent()
+        self.state.bat_mv = self.board.pmu.battery_mv()
+        self.state.charging = self.board.pmu.is_charging()
+        self.state.usb_power = self.board.pmu.is_vbus_in()
+        if self.ble is not None:
+            self.ble.send_battery_stat()
 
     def _touch_activity(self):
         self._last_activity_ms = time.ticks_ms()
@@ -81,8 +94,11 @@ class WatchApp:
             self.board.display.set_brightness(self.state.active_brightness())
             if self.ble is not None:
                 self.ble.set_low_power(False)
+            if self.lora is not None:
+                self.lora.set_low_power(False)
             self._screen_asleep = False
             self._screen_dimmed = False
+            self._refresh_battery()
             self.state.dirty = True
         elif self._screen_dimmed:
             self.board.display.set_brightness(self.state.active_brightness())
@@ -90,12 +106,27 @@ class WatchApp:
 
     def _sleep_screen(self):
         if not self._screen_asleep:
+            # Refresh USB VBUS status right before sleeping so battery-only lightsleep is accurate
+            try:
+                self.state.usb_power = self.board.pmu.is_vbus_in()
+            except Exception:
+                pass
             self.board.display.sleep()
-            self.board.enter_sleep_hw()
-            if self.board.imu is not None:
-                self.board.imu.reset_wake_state()
+            self.board.enter_sleep_hw(
+                wrist_wake=self.state.wrist_wake_on,
+                gnss_active=self.state.gnss_active,
+            )
             if self.ble is not None:
                 self.ble.set_low_power(True)
+            if self.lora is not None:
+                self.lora.set_low_power(True)
+            # Arm hardware RTC GPIO wakeups if BLE is OFF (enables true ESP32-S3 lightsleep)
+            if not self.state.ble_on and hasattr(self.board, "configure_lightsleep_wake"):
+                dio1 = getattr(self.lora, "_dio1_irq_pin", None) if self.lora is not None else None
+                self.board.configure_lightsleep_wake(
+                    lora_dio1_pin=dio1,
+                    wrist_wake=self.state.wrist_wake_on,
+                )
             self._screen_asleep = True
             self._screen_dimmed = False
             # Drop ESP32-S3 CPU to 80 MHz while asleep (saves ~20 mA, keeps BLE + LoRa alive)
@@ -103,6 +134,7 @@ class WatchApp:
                 machine.freq(80_000_000)
             except Exception:
                 pass
+            gc.collect()
 
     def _feedback_tap(self):
         # Swipes and taps use haptics only (speaker chimes reserved for LoRa RX & direct messages)
@@ -125,6 +157,7 @@ class WatchApp:
             body = message.content.decode("utf-8", "replace") if isinstance(message.content, (bytes, bytearray)) else str(message.content)
         print("WATCH ALERT from", src, ":", title, body)
         self.state.add_alert(src, title or ("Msg " + src), body or "(ping)")
+        self._signal_wake()
         self._feedback_alert()
 
     def _on_announce(self, dest_hash, app_data, packet):
@@ -186,6 +219,9 @@ class WatchApp:
             pass
 
         # 1. Hardware bring-up & saved UI preferences
+        s3_dbg = (self.board.BOARD_NAME == "twatch_s3")
+        if s3_dbg:
+            print("[S3] WatchApp setup start (mem_free=%d)" % gc.mem_free())
         self.state.load_prefs()
         self.board.init(init_display=True, init_touch=True)
         self.board.display.set_brightness(self.state.active_brightness())
@@ -195,6 +231,8 @@ class WatchApp:
         self.state.charging = self.board.pmu.is_charging()
         self.state.usb_power = self.board.pmu.is_vbus_in()
         self.ui.render()
+        if s3_dbg:
+            print("[S3] UI first render OK (bright=%d)" % self.state.active_brightness())
 
         # 2. Boot uP-reticulum (leaf mode, no background stamp mining, GPS-only clock policy)
         self.rns = Reticulum(loglevel=4)
@@ -260,17 +298,30 @@ class WatchApp:
             on_radio_config=self.lora.apply_rnode_config,
             on_time_sync=self._on_time_sync,
         )
+        self.ble.set_wake_callback(self._signal_wake)
         self.lora.attach_ble(self.ble)
-        self.ble.start()
+        if self.state.ble_on:
+            self.ble.start()
+        else:
+            self.ble.stop()
 
-        # 6. Enable BHI260AP wrist-raise wake if turned on in preferences
+        # 6. Enable BHI260AP wrist-raise wake if turned on in preferences (suspend while screen awake)
         if self.state.wrist_wake_on and self.board.imu is not None:
-            self.board.imu.enable()
+            if self.board.imu.enable() and hasattr(self.board.imu, "suspend"):
+                self.board.imu.suspend()
+
+        # Wire hardware button & IMU IRQs to wake _ui_loop instantly from deep idle
+        if hasattr(self.board, "set_wake_callback"):
+            self.board.set_wake_callback(self._signal_wake)
 
         gc.threshold(-1)
         gc.collect()
         self.state.dirty = True
         self.ui.render()
+        if s3_dbg:
+            print("[S3] WatchApp setup complete (lora=%s ble=%s mem_free=%d)" % (
+                self.state.lora_online, self.state.ble_on, gc.mem_free()
+            ))
         self._feedback_tap()
 
     async def _ui_loop(self):
@@ -340,17 +391,27 @@ class WatchApp:
                         elif self.state.toast is not None:
                             self.state.toast = None
                             self.state.dirty = True
-                        elif self.ui.face in (0, 2) and ty >= self.board.QR_TAP_Y_MIN and self.state.watch_qr is not None:
+                        elif self.ui.face == 2 and ty >= self.board.QR_TAP_Y_MIN and self.state.watch_qr is not None:
                             self.state.show_qr = True
                             self.state.dirty = True
                             self._feedback_tap()
                         elif self.ui.face == 2:
                             self.state.mark_all_read()
-                        elif self.ui.face == 3:
+                        elif self.ui.face in (3, 4):
                             act = self.ui.handle_settings_tap(tx, ty)
                             if act == "toggle_theme":
                                 self.state.cycle_theme()
                                 self._feedback_tap()
+                            elif act == "toggle_ble":
+                                on = self.state.toggle_ble()
+                                if self.ble is not None:
+                                    self.ble.set_enabled(on)
+                                self._feedback_tap()
+                                self.state.toast = (
+                                    "BLE RADIO",
+                                    "ON (RNode)" if on else "OFF (Deep Sleep)",
+                                    time.ticks_add(now, 2000),
+                                )
                             elif act == "toggle_haptics":
                                 self.state.toggle_haptics()
                                 self._feedback_tap()
@@ -361,7 +422,8 @@ class WatchApp:
                                 on = self.state.toggle_wrist_wake()
                                 if self.board.imu is not None:
                                     if on:
-                                        self.board.imu.enable()
+                                        if self.board.imu.enable() and hasattr(self.board.imu, "suspend"):
+                                            self.board.imu.suspend()
                                     else:
                                         self.board.imu.disable()
                                 self._feedback_tap()
@@ -383,18 +445,14 @@ class WatchApp:
                                 self.state.dirty = True
                                 asyncio.create_task(self._run_gnss_sync())
 
-            # Refresh battery every 10 s awake, 30 s asleep
-            bat_period = 30_000 if self._screen_asleep else 10_000
-            if time.ticks_diff(now, last_bat_ms) >= bat_period:
-                last_bat_ms = now
-                self.state.bat_pct = self.board.pmu.battery_percent()
-                self.state.bat_mv = self.board.pmu.battery_mv()
-                self.state.charging = self.board.pmu.is_charging()
-                self.state.usb_power = self.board.pmu.is_vbus_in()
-                if self.ble is not None:
-                    self.ble.send_battery_stat()
-                if not self._screen_asleep:
-                    self.state.dirty = True
+            # Refresh battery: every 10 s awake, 120 s asleep+BLE connected, skipped asleep+disconnected
+            if not self._screen_asleep or self.state.ble_connected:
+                bat_period = 120_000 if self._screen_asleep else 10_000
+                if time.ticks_diff(now, last_bat_ms) >= bat_period:
+                    last_bat_ms = now
+                    self._refresh_battery()
+                    if not self._screen_asleep:
+                        self.state.dirty = True
 
             # Auto-sleep AMOLED directly when idle timeout expires (no intermediate dim step)
             if not self._screen_asleep:
@@ -414,10 +472,45 @@ class WatchApp:
 
             if not self._screen_asleep:
                 await asyncio.sleep_ms(40)
-            elif self.state.wrist_wake_on:
-                await asyncio.sleep_ms(100)
+            elif (
+                not self.state.ble_on
+                and not self.state.gnss_active
+                and not self.state.usb_power
+                and hasattr(machine, "lightsleep")
+            ):
+                # True ESP32-S3 hardware light sleep (~0.8 mA MCU + ~5 mA SX1262 RX = ~6-8 mA total!)
+                # Wakes in < 1 ms on LoRa DIO1 (GPIO14), PWR (GPIO7), BOOT (GPIO0), or IMU (GPIO8).
+                dio1 = getattr(self.lora, "_dio1_irq_pin", None) if self.lora is not None else None
+                lora_busy = (self.lora is not None and self.lora._rx_pending) or (dio1 is not None and dio1.value() == 1)
+                if not lora_busy and not self.state.wake_requested:
+                    try:
+                        machine.lightsleep(250 if self.state.wrist_wake_on else 2_000)
+                    except Exception:
+                        await asyncio.sleep_ms(250)
+                    # Immediately hand off any LoRa packet that woke us from lightsleep
+                    if dio1 is not None and dio1.value() == 1 and self.lora is not None:
+                        self.lora._rx_pending = True
+                        if self.lora._rx_flag is not None:
+                            self.lora._rx_flag.set()
+                    # If BOOT button woke us while held low, wake screen & clear latch so release won't re-sleep
+                    if hasattr(self.board, "boot_btn") and self.board.boot_btn is not None and self.board.boot_btn.value() == 0:
+                        self.board._boot_pressed = False
+                        self.board._boot_event = None
+                        self._touch_activity()
+                await asyncio.sleep_ms(0)
             else:
-                await asyncio.sleep_ms(250)
+                # If plugged into USB with BLE OFF, periodically check if USB was unplugged
+                if not self.state.ble_on and self.state.usb_power:
+                    if time.ticks_diff(now, last_bat_ms) >= 5_000:
+                        last_bat_ms = now
+                        try:
+                            self.state.usb_power = self.board.pmu.is_vbus_in()
+                        except Exception:
+                            pass
+                if self.state.wrist_wake_on:
+                    await asyncio.sleep_ms(200)
+                else:
+                    await asyncio.sleep_ms(250)
 
     async def _announce_loop(self):
         # Initial announce 5s after boot
@@ -446,6 +539,12 @@ class WatchApp:
             self.board.pmu.set_ldo("BLDO1", 3300, False)
         finally:
             self._gnss_busy = False
+            # If screen fell asleep during GNSS sync, re-gate DRV2605 (buzz_click) & BLDO1 off
+            if self._screen_asleep:
+                self.board.enter_sleep_hw(
+                    wrist_wake=self.state.wrist_wake_on,
+                    gnss_active=False,
+                )
 
     async def _gnss_boot_sync(self):
         if self.board.HAS_GNSS and getattr(config, "GNSS_SYNC_ON_BOOT", True):
@@ -472,8 +571,14 @@ def start():
         if machine.Pin(0, machine.Pin.IN, machine.Pin.PULL_UP).value() == 0:
             print("SAFE MODE (BOOT held) - skipping WatchApp")
             return
-    app = WatchApp()
-    asyncio.run(app.run())
+    try:
+        app = WatchApp()
+        asyncio.run(app.run())
+    except Exception as e:
+        print("FATAL WATCH ERROR:", repr(e))
+        if hasattr(sys, "print_exception"):
+            sys.print_exception(e)
+        raise
 
 
 if __name__ == "__main__":

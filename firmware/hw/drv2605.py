@@ -35,6 +35,10 @@ class DRV2605:
         # Select library 1 (TS2200 A)
         self._write8(_REG_LIBRARY, 0x01)
 
+    def standby(self):
+        # Enter software standby (bit 6 = STANDBY)
+        self._write8(_REG_MODE, 0x40)
+
     def play(self, effect=FX_STRONG_CLICK):
         self._write8(_REG_WAVESEQ1, effect)
         self._write8(_REG_WAVESEQ2, 0)

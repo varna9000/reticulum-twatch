@@ -34,17 +34,14 @@ class CO5300:
     ):
         self.width = WIDTH
         self.height = HEIGHT
+        self._spi_bus = spi_bus
+        self._sck_pin = sck
+        self._mosi_pin = mosi
+        self._baudrate = baudrate
         self._cs = Pin(cs, Pin.OUT, value=1)
         self._rst = Pin(rst, Pin.OUT, value=1) if rst is not None else None
-        # miso unused on 1-bit write-only display bus
-        self._spi = SPI(
-            spi_bus,
-            baudrate=baudrate,
-            polarity=0,
-            phase=0,
-            sck=Pin(sck),
-            mosi=Pin(mosi),
-        )
+        self._spi = None
+        self._init_spi()
         # Allocate 410x502x2 = 411,640 byte framebuffer (lives in 8 MB PSRAM)
         self.buf = bytearray(WIDTH * HEIGHT * 2)
         self.fb = framebuf.FrameBuffer(self.buf, WIDTH, HEIGHT, framebuf.RGB565)
@@ -53,6 +50,27 @@ class CO5300:
         self._win = bytearray(4)
         self._asleep = False
         self._brightness = 180
+
+    def _init_spi(self):
+        if self._spi is None:
+            # Pass miso=None so SPI(2) never claims default GPIO37 (DISP_RST on Ultra)
+            self._spi = SPI(
+                self._spi_bus,
+                baudrate=self._baudrate,
+                polarity=0,
+                phase=0,
+                sck=Pin(self._sck_pin),
+                mosi=Pin(self._mosi_pin),
+                miso=None,
+            )
+
+    def _deinit_spi(self):
+        if self._spi is not None:
+            try:
+                self._spi.deinit()
+            except Exception:
+                pass
+            self._spi = None
 
     def _cmd(self, cmd, data=None):
         h = self._hdr
@@ -67,6 +85,11 @@ class CO5300:
         self._cs.value(1)
 
     def init(self):
+        # Pulse CS low briefly before RST to guarantee exit if panel was ever in DSTB
+        self._cs.value(0)
+        time.sleep_ms(10)
+        self._cs.value(1)
+        time.sleep_ms(10)
         if self._rst is not None:
             self._rst.value(0)
             time.sleep_ms(20)
@@ -91,18 +114,23 @@ class CO5300:
     def set_brightness(self, level):
         level = max(0, min(255, int(level)))
         self._brightness = level
-        self._cmd(0x51, bytes((level,)))
+        if not self._asleep and self._spi is not None:
+            self._cmd(0x51, bytes((level,)))
 
     def sleep(self):
         if not self._asleep:
+            self._init_spi()
             self._cmd(0x28)  # Display Off
             time.sleep_ms(10)
             self._cmd(0x10)  # Sleep In
             time.sleep_ms(50)
+            # Gate off ESP32-S3 SPI2 peripheral clock while panel is in Sleep In
+            self._deinit_spi()
             self._asleep = True
 
     def wake(self):
         if self._asleep:
+            self._init_spi()
             self._cmd(0x11)  # Sleep Out
             time.sleep_ms(120)
             self._cmd(0x29)  # Display On
@@ -127,6 +155,8 @@ class CO5300:
 
     def flush(self):
         """Push the entire 410x502 framebuffer to the AMOLED."""
+        if self._asleep or self._spi is None:
+            return
         self._set_window(0, 0, WIDTH - 1, HEIGHT - 1)
         h = self._hdr
         h[0] = 0x02
@@ -140,6 +170,8 @@ class CO5300:
 
     def flush_rect(self, x, y, w, h):
         """Push a rectangular region (2-pixel aligned for CO5300)."""
+        if self._asleep or self._spi is None:
+            return
         x0 = max(0, x & ~1)
         y0 = max(0, y & ~1)
         x1 = min(WIDTH - 1, ((x + w + 1) & ~1) - 1)

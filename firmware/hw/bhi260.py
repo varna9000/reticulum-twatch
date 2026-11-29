@@ -56,6 +56,13 @@ class BHI260AP:
         self.addr = addr
         self.irq = Pin(int_pin, Pin.IN)
         self.ready = False
+        self._suspended = False
+        self._irq_pending = False
+        self._wake_cb = None
+        try:
+            self.irq.irq(trigger=Pin.IRQ_RISING, handler=self._on_irq)
+        except Exception:
+            pass
         self._buf1 = bytearray(1)
         self._fifo = bytearray(194)
 
@@ -68,6 +75,19 @@ class BHI260AP:
         self._hold_cnt = 0
         self._last_wake_ms = 0
         self.last_acc = (0, 0, 0)
+
+    def _on_irq(self, pin):
+        self._irq_pending = True
+        cb = self._wake_cb
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def set_wake_callback(self, cb):
+        """Register an ISR-safe callback (e.g. ThreadSafeFlag.set) for IMU FIFO IRQ."""
+        self._wake_cb = cb
 
     def _r8(self, reg):
         self.i2c.readfrom_mem_into(self.addr, reg, self._buf1)
@@ -150,8 +170,9 @@ class BHI260AP:
             self._read_fifo(_REG_CHAN_FIFO_W)
             self._read_fifo(_REG_CHAN_FIFO_NW)
 
-            # 12.5 Hz ACC_CORRECTED balances low power with responsive wrist-raise detection
-            self._config_sensor(_SID_ACC_CORRECTED, 12.5, 0)
+            # 12.5 Hz ACC_CORRECTED with 200 ms FIFO batching balances low power & responsive wake
+            self._config_sensor(_SID_ACC_CORRECTED, 12.5, 200)
+            self._suspended = False
             self.reset_wake_state()
             self.ready = True
             print("BHI260: wrist-raise active (FW %d B)" % fw_len)
@@ -161,8 +182,32 @@ class BHI260AP:
             self.disable()
             return False
 
+    def suspend(self):
+        """Suspend accelerometer (0 Hz) while screen is awake; keeps RAM firmware loaded (~20 uA)."""
+        if self.ready and not self._suspended:
+            try:
+                self._config_sensor(_SID_ACC_CORRECTED, 0.0, 0)
+                self._read_fifo(_REG_CHAN_FIFO_NW)
+                self._irq_pending = False
+                self._suspended = True
+            except OSError:
+                pass
+
+    def resume(self):
+        """Resume 12.5 Hz batched accelerometer (200 ms latency) when entering sleep."""
+        if self.ready and self._suspended:
+            try:
+                self._config_sensor(_SID_ACC_CORRECTED, 12.5, 200)
+                self._suspended = False
+                self._irq_pending = False
+                self.reset_wake_state()
+            except OSError:
+                pass
+
     def disable(self):
         self.ready = False
+        self._suspended = False
+        self._irq_pending = False
         try:
             self.pmu.set_ldo("ALDO4", 3300, False)
         except Exception:
@@ -209,8 +254,12 @@ class BHI260AP:
 
     def poll_wrist_wake(self):
         """Return True on a natural smartwatch raise-to-look gesture without filter lag."""
-        if not self.ready:
+        if not self.ready or self._suspended:
             return False
+        # Gate I2C FIFO reads on BHI260 INT pin (GPIO8) to keep I2C bus silent when idle
+        if not self._irq_pending and self.irq.value() == 0:
+            return False
+        self._irq_pending = False
         acc = self._read_latest_acc()
         if acc is None:
             return False

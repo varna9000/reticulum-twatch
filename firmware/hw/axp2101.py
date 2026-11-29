@@ -68,9 +68,9 @@ class AXP2101:
         return self._read8(_REG_CHIP_ID)
 
     def init_watch(self):
-        """Configure AXP2101 for T-Watch Ultra: safe charge rate, ADC/gauge, minimal rails."""
-        # Enable battery voltage, VBUS, VSYS, TS ADCs
-        self._write8(_REG_ADC_EN, 0x3F)
+        """Configure AXP2101 for T-Watch Ultra: safe charge rate, minimal ADCs/rails."""
+        # Enable only battery voltage, TS, and VBUS ADCs (0x07); keep VSYS/DieTemp/GPADC off
+        self._write8(_REG_ADC_EN, 0x07)
         # Enable cell charger + fuel gauge + button battery charger
         val = self._read8(_REG_CHG_GAUGE_EN)
         self._write8(_REG_CHG_GAUGE_EN, val | 0x0B)
@@ -83,6 +83,7 @@ class AXP2101:
         self.clear_irqs()
 
         # Configure power rails: only Display (ALDO2) + LoRa (ALDO3) ON by default
+        # Note: per LilyGoLib, keep ALDO2 enabled during sleep (cutting it causes +600 uA back-feed)
         self.set_ldo("ALDO2", 3300, True)   # Display
         self.set_ldo("ALDO3", 3300, True)   # LoRa SX1262
         self.set_ldo("ALDO1", 3300, False)  # SD Card OFF
@@ -91,10 +92,26 @@ class AXP2101:
         self.set_ldo("BLDO2", 3300, False)  # Speaker OFF
         self.set_ldo("DLDO1", 3300, False)  # NFC OFF
 
+    def set_sleep_adcs(self, asleep):
+        """Minimize AXP2101 ADC power while sleeping (VBAT-only 0x01 vs active 0x07)."""
+        self._write8(_REG_ADC_EN, 0x01 if asleep else 0x07)
+
+    def ensure_ultra_sleep_rails(self, keep_imu=False, keep_gnss=False):
+        """Force all unused T-Watch Ultra LDO rails OFF in a single I2C write.
+
+        Keeps ALDO2 (Display - avoids +600 uA back-feed per LilyGoLib) and ALDO3 (LoRa) ON.
+        """
+        mask = 0x02 | 0x04  # ALDO2 (Display) + ALDO3 (LoRa)
+        if keep_imu:
+            mask |= 0x08    # ALDO4 (BHI260AP)
+        if keep_gnss:
+            mask |= 0x10    # BLDO1 (GNSS)
+        self._write8(_REG_LDO_ONOFF0, mask)
+
     def init_watch_s3(self):
         """Configure AXP2101 for T-Watch-S3: 100 mA charge cap (470 mAh cell) + S3 rails."""
-        # Enable battery voltage, VBUS, VSYS, TS ADCs
-        self._write8(_REG_ADC_EN, 0x3F)
+        # Enable only battery voltage, TS, and VBUS ADCs (0x07); keep VSYS/DieTemp/GPADC off
+        self._write8(_REG_ADC_EN, 0x07)
         # Enable cell charger + fuel gauge + button battery charger
         val = self._read8(_REG_CHG_GAUGE_EN)
         self._write8(_REG_CHG_GAUGE_EN, val | 0x0B)
@@ -158,6 +175,13 @@ class AXP2101:
                 return "long"
             if s1 & IRQ1_POK_SHORT:
                 return "short"
+        # Clear any stray IRQ0/IRQ2 flags so open-drain PMU_IRQ (GPIO7) always releases high
+        s0 = self._read8(_REG_IRQ_STAT0)
+        if s0:
+            self._write8(_REG_IRQ_STAT0, s0)
+        s2 = self._read8(_REG_IRQ_STAT2)
+        if s2:
+            self._write8(_REG_IRQ_STAT2, s2)
         return None
 
     def clear_irqs(self):

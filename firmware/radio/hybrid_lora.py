@@ -21,7 +21,15 @@ class HybridLoRaInterface(LoRaInterface):
         self._ble = ble_bridge
         self._loopback = loopback
         self._rx_pending = False
+        self._low_power = False
         self._dio1_irq_pin = None
+        self._rx_flag = None
+        try:
+            import uasyncio as asyncio
+            if hasattr(asyncio, "ThreadSafeFlag"):
+                self._rx_flag = asyncio.ThreadSafeFlag()
+        except Exception:
+            pass
         super().__init__(config)
         self._sync_state_params()
         if isinstance(self._lbt_rssi, (int, float)):
@@ -31,6 +39,14 @@ class HybridLoRaInterface(LoRaInterface):
 
     def _on_dio1(self, pin):
         self._rx_pending = True
+        if self._rx_flag is not None:
+            self._rx_flag.set()
+
+    def set_low_power(self, enabled):
+        """Switch LoRa poll loop between active and deep-idle watchdog intervals."""
+        self._low_power = bool(enabled)
+        if not self._low_power and self._rx_flag is not None:
+            self._rx_flag.set()
 
     def _setup_dio1_irq(self):
         try:
@@ -95,7 +111,7 @@ class HybridLoRaInterface(LoRaInterface):
             print("LoRa pref save error:", e)
 
     async def poll_loop(self):
-        """DIO1-gated RX loop: avoids idle SPI transactions until SX1262 signals DIO1."""
+        """DIO1-gated RX loop: zero idle SPI & CPU wakeups until SX1262 asserts DIO1."""
         import uasyncio as asyncio
 
         if not self.online or self._dio1_irq_pin is None:
@@ -104,11 +120,13 @@ class HybridLoRaInterface(LoRaInterface):
         log("LoRa DIO1-gated poll loop started for " + self.name, LOG_NOTICE)
         _last_gc = time.time()
         _last_wd = time.time()
+        _wait_for_ms = getattr(asyncio, "wait_for_ms", None)
 
         while self.online:
             try:
                 now = time.time()
-                if now - _last_gc >= 30:
+                gc_period = 120 if self._low_power else 30
+                if now - _last_gc >= gc_period:
                     gc.collect()
                     _last_gc = now
 
@@ -116,8 +134,9 @@ class HybridLoRaInterface(LoRaInterface):
                     self._reasm_buf = None
                     self._reasm_seq = None
 
-                # Only hit SPI when DIO1 fired/high, or every 10 s as a safety watchdog
-                need_poll = self._rx_pending or (self._dio1_irq_pin.value() == 1) or (now - _last_wd >= 10)
+                # Only hit SPI when DIO1 fired/high, or on safety watchdog (30s asleep, 10s awake)
+                wd_period = 30 if self._low_power else 10
+                need_poll = self._rx_pending or (self._dio1_irq_pin.value() == 1) or (now - _last_wd >= wd_period)
                 if need_poll:
                     self._rx_pending = False
                     _last_wd = now
@@ -145,4 +164,12 @@ class HybridLoRaInterface(LoRaInterface):
             except Exception as e:
                 log("LoRa poll error: " + str(e), LOG_ERROR)
 
-            await asyncio.sleep_ms(50)
+            if self._rx_pending or self._dio1_irq_pin.value() == 1:
+                await asyncio.sleep_ms(0)
+            elif self._rx_flag is not None and _wait_for_ms is not None:
+                try:
+                    await _wait_for_ms(self._rx_flag.wait(), 30_000 if self._low_power else 10_000)
+                except asyncio.TimeoutError:
+                    pass
+            else:
+                await asyncio.sleep_ms(250 if self._low_power else 50)

@@ -50,10 +50,10 @@ def _draw_clock_240(fb, hhmm, x, y, color=WHITE, colon_color=None, thin=False):
 
 
 def _draw_pip_tabs_240(fb, active_idx):
-    """Draw compact Pip-Boy 3000 top tab bar across x=6..234, y=4..24."""
-    tabs = ("STAT", "RF", "MSG", "CFG")
-    widths = (56, 44, 52, 52)
-    tx = 12
+    """Draw compact 5-tab Pip-Boy 3000 top bar across x=6..234, y=4..24."""
+    tabs = ("CLK", "RF", "MSG", "CFG", "PWR")
+    widths = (42, 34, 42, 42, 42)
+    tx = 11
     y_line = 22
     fb.hline(6, y_line, 228, PIP_MID)
     for i, label in enumerate(tabs):
@@ -85,8 +85,8 @@ class WatchUI:
     def __init__(self, board, state):
         self.board = board
         self.state = state
-        self.face = 0  # 0=Clock, 1=Signal, 2=Alerts, 3=Settings
-        self.num_faces = 4
+        self.face = 0  # 0=Clock, 1=Signal, 2=Alerts, 3=Display/Audio CFG, 4=Power/RF PWR
+        self.num_faces = 5
 
     def next_face(self):
         self.face = (self.face + 1) % self.num_faces
@@ -101,14 +101,18 @@ class WatchUI:
         self.state.dirty = True
 
     def handle_settings_tap(self, x, y):
-        if 32 <= y <= 68:
-            return "toggle_theme"
-        if 74 <= y <= 114:
-            return "toggle_haptics" if x < 120 else "toggle_chimes"
-        if 120 <= y <= 160:
-            return "toggle_wrist" if x < 120 else "cycle_brightness"
-        if 166 <= y <= 206:
-            return "announce"
+        if self.face == 3:
+            if 34 <= y <= 82:
+                return "toggle_theme"
+            if 92 <= y <= 146:
+                return "toggle_haptics" if x < 120 else "toggle_chimes"
+            if 156 <= y <= 206:
+                return "cycle_brightness"
+        elif self.face == 4:
+            if 34 <= y <= 94:
+                return "toggle_ble" if x < 120 else "toggle_wrist"
+            if 106 <= y <= 162:
+                return "announce"
         return None
 
     def _dots(self, fb, idx):
@@ -137,8 +141,10 @@ class WatchUI:
             self._render_signal(fb)
         elif self.face == 2:
             self._render_alerts(fb)
+        elif self.face == 3:
+            self._render_settings_ui(fb)
         else:
-            self._render_settings(fb)
+            self._render_settings_pwr(fb)
 
         if self.state.pairing_pin is not None:
             self._render_pairing_pin(fb, self.state.pairing_pin)
@@ -331,40 +337,76 @@ class WatchUI:
         self._dots(fb, 2)
 
     # =========================================================================
-    # FACE 3: SETTINGS (240x240, NO GPS SYNC)
+    # FACE 3: CFG — DISPLAY & AUDIO (240x240)
     # =========================================================================
-    def _render_settings(self, fb):
+    def _render_settings_ui(self, fb):
         st = self.state
         th = st.theme
         if th == "fallout":
             _draw_pip_tabs_240(fb, 3)
             c_hi, c_mid, c_accent = PIP_HI, PIP_MID, PIP_WARN
         elif th == "oblivion":
-            draw_text_centered(fb, "SYSTEM CONFIG", 8, ICE, 1, width=240)
+            draw_text_centered(fb, "DISPLAY CONFIG", 8, ICE, 1, width=240)
             fb.hline(10, 22, 220, TEAL)
             c_hi, c_mid, c_accent = WHITE, TEAL, ICE
         else:
-            draw_text_centered(fb, "SETTINGS", 8, CYAN, 1, width=240)
+            draw_text_centered(fb, "DISPLAY", 8, CYAN, 1, width=240)
             fb.hline(10, 22, 220, DGRAY)
             c_hi, c_mid, c_accent = WHITE, GRAY, CYAN
 
         def _tile(x, y, w, h, title, val, active=True):
             col = c_accent if active else c_mid
             fb.rect(x, y, w, h, col)
-            draw_text(fb, title, x + 8, y + 7, c_mid, 1)
-            draw_text(fb, val, x + 8, y + 21, c_hi if active else c_mid, 1)
+            draw_text(fb, title, x + 8, y + 8, c_mid, 1)
+            draw_text(fb, val, x + 8, y + 26, c_hi if active else c_mid, 2)
 
-        _tile(10, 32, 220, 36, "WATCH THEME", st.theme.upper(), True)
-        _tile(10, 74, 106, 40, "HAPTICS", "ON" if st.haptics_on else "OFF", st.haptics_on)
-        _tile(124, 74, 106, 40, "CHIMES", "ON" if st.chimes_on else "OFF", st.chimes_on)
-        _tile(10, 120, 106, 40, "WRIST WAKE", "ON" if st.wrist_wake_on else "OFF", st.wrist_wake_on)
-        _tile(124, 120, 106, 40, "BRIGHTNESS", BRIGHTNESS_NAMES[st.brightness_idx], True)
-
-        # Full-width ANNOUNCE action (no GPS SYNC on T-Watch-S3)
-        fb.rect(10, 166, 220, 40, c_accent)
-        draw_text_centered(fb, "SEND LORA ANNOUNCE", 182, c_hi, 1, width=240)
+        _tile(10, 34, 220, 48, "WATCH THEME", st.theme.upper(), True)
+        _tile(10, 92, 106, 54, "HAPTICS", "ON" if st.haptics_on else "OFF", st.haptics_on)
+        _tile(124, 92, 106, 54, "CHIMES", "ON" if st.chimes_on else "OFF", st.chimes_on)
+        _tile(10, 156, 220, 50, "BRIGHTNESS", BRIGHTNESS_NAMES[st.brightness_idx], True)
 
         self._dots(fb, 3)
+
+    # =========================================================================
+    # FACE 4: PWR — POWER & RADIO (240x240, BLE TOGGLE + WRIST + ANNOUNCE)
+    # =========================================================================
+    def _render_settings_pwr(self, fb):
+        st = self.state
+        th = st.theme
+        if th == "fallout":
+            _draw_pip_tabs_240(fb, 4)
+            c_hi, c_mid, c_accent = PIP_HI, PIP_MID, PIP_WARN
+        elif th == "oblivion":
+            draw_text_centered(fb, "POWER & RF", 8, ICE, 1, width=240)
+            fb.hline(10, 22, 220, TEAL)
+            c_hi, c_mid, c_accent = WHITE, TEAL, ICE
+        else:
+            draw_text_centered(fb, "POWER & RF", 8, CYAN, 1, width=240)
+            fb.hline(10, 22, 220, DGRAY)
+            c_hi, c_mid, c_accent = WHITE, GRAY, CYAN
+
+        def _tile(x, y, w, h, title, val, active=True):
+            col = c_accent if active else c_mid
+            fb.rect(x, y, w, h, col)
+            draw_text(fb, title, x + 8, y + 10, c_mid, 1)
+            draw_text(fb, val, x + 8, y + 30, c_hi if active else c_mid, 2)
+
+        _tile(10, 34, 106, 60, "BLE RADIO", "ON" if st.ble_on else "OFF", st.ble_on)
+        _tile(124, 34, 106, 60, "WRIST WAKE", "ON" if st.wrist_wake_on else "OFF", st.wrist_wake_on)
+
+        # Full-width ANNOUNCE action (no GPS SYNC on T-Watch-S3)
+        fb.rect(10, 106, 220, 56, c_accent)
+        draw_text(fb, "LORA MESH", 18, 114, c_mid, 1)
+        draw_text_centered(fb, "SEND ANNOUNCE", 134, c_hi, 2, width=240)
+
+        if not st.ble_on:
+            draw_text_centered(fb, "BLE OFF = DEEP SLEEP", 176, c_accent, 1, width=240)
+            draw_text_centered(fb, "LoRa RX stays live", 194, c_mid, 1, width=240)
+        else:
+            draw_text_centered(fb, "BLE ON = RNODE MODE", 176, c_mid, 1, width=240)
+            draw_text_centered(fb, "Turn OFF for max bat", 194, c_mid, 1, width=240)
+
+        self._dots(fb, 4)
 
     # =========================================================================
     # FULL-SCREEN QR & MODALS (240x240)

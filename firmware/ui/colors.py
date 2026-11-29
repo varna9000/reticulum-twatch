@@ -32,3 +32,13 @@ PIP_DARK   = rgb565(10, 62, 22)     # Empty segments & subtle lines
 PIP_BG     = rgb565(5, 28, 12)      # Subtle CRT active tab tint
 PIP_WARN   = rgb565(255, 210, 45)   # Vault-Tec gold/amber highlight
 PIP_RAD    = rgb565(255, 78, 52)    # Radiation/critical red-orange
+
+# Minimalist Classic horological palette
+CL_WHITE   = rgb565(248, 250, 252)  # Platinum white hero digits
+CL_SILVER  = rgb565(175, 184, 198)  # Cool silver secondary text
+CL_SLATE   = rgb565(92, 102, 118)   # Muted slate metadata
+CL_HAIR    = rgb565(42, 48, 58)     # Whisper hairline dividers
+CL_CYAN    = rgb565(56, 210, 230)   # Refined cyan accent
+CL_GREEN   = rgb565(52, 220, 128)   # Emerald connected/signal accent
+CL_GOLD    = rgb565(240, 192, 72)   # Warm gold sleep/charging accent
+CL_RED     = rgb565(245, 76, 76)    # Low-battery/critical red

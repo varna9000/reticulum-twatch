@@ -67,7 +67,23 @@ class TWatchS3:
         self.imu = None
         self.display = None
         self.touch = None
+        self._pmu_irq_pin = None
+        self._pmu_irq_pending = False
+        self._wake_cb = None
         self._drv_enabled = False
+
+    def _on_pmu_irq(self, pin):
+        self._pmu_irq_pending = True
+        cb = self._wake_cb
+        if cb is not None:
+            try:
+                cb()
+            except Exception:
+                pass
+
+    def set_wake_callback(self, cb):
+        """Register an ISR-safe wakeup callback (e.g. ThreadSafeFlag.set) for PMU button IRQ."""
+        self._wake_cb = cb
 
     def init(self, init_display=True, init_touch=True):
         # 1. Deselect LoRa CS before powering rails
@@ -75,23 +91,44 @@ class TWatchS3:
 
         # 2. Main I2C0 bus
         self.i2c = I2C(0, scl=Pin(PIN_I2C_SCL), sda=Pin(PIN_I2C_SDA), freq=400_000)
+        try:
+            print("[S3] I2C0:", [hex(a) for a in self.i2c.scan()])
+        except Exception as e:
+            print("[S3] I2C0 scan err:", e)
 
         # 3. AXP2101 PMU: safe 100 mA charge limit (470 mAh battery) + S3 rails
         self.pmu = AXP2101(self.i2c)
         self.pmu.init_watch_s3()
-        time.sleep_ms(30)
+        time.sleep_ms(50)
+        try:
+            print(
+                "[S3] PMU id=0x%02x vbat=%dmV vbus=%dmV pct=%d%% ldo=0x%02x" % (
+                    self.pmu.chip_id(),
+                    self.pmu.battery_mv(),
+                    self.pmu.vbus_mv(),
+                    self.pmu.battery_percent(),
+                    self.pmu._read8(0x90),
+                )
+            )
+        except Exception as e:
+            print("[S3] PMU diag err:", e)
 
         # 4. Hardware RTC (PCF8563 at reg 0x02) -> sync ESP32 internal RTC if valid
         self.rtc = PCF8563(self.i2c)
         self.sync_system_clock_from_rtc()
 
         # 5. Haptic driver (DRV2605L, EN on BLDO2), Speaker (MAX98357A), IMU (BMA423)
+        # Gate DRV2605L off immediately after probe; powered on-demand only inside buzz()
         try:
             self.drv = DRV2605(self.i2c)
             self.drv.init()
-            self._drv_enabled = True
+            self.drv.standby()
+            self.pmu.set_ldo("BLDO2", 3300, False)
+            self._drv_enabled = False
         except OSError:
             self.drv = None
+            self.pmu.set_ldo("BLDO2", 3300, False)
+            self._drv_enabled = False
         self.speaker = Speaker(
             pmu=None,
             bclk=SPK_BCLK,
@@ -101,8 +138,18 @@ class TWatchS3:
         )
         self.imu = BMA423(self.i2c)
 
+        # Hardware IRQ for AXP2101 POK button (GPIO21, active low)
+        self._pmu_irq_pin = Pin(PIN_PMU_IRQ, Pin.IN, Pin.PULL_UP)
+        try:
+            self._pmu_irq_pin.irq(trigger=Pin.IRQ_FALLING, handler=self._on_pmu_irq)
+        except Exception:
+            pass
+
         # 6. ST7789V3 240x240 IPS display
         if init_display:
+            print("[S3] ST7789 init (bus=%d sck=%d mosi=%d cs=%d dc=%d bl=%d)" % (
+                DISP_SPI_BUS, DISP_SCK, DISP_MOSI, DISP_CS, DISP_DC, DISP_BL
+            ))
             self.display = ST7789(
                 spi_bus=DISP_SPI_BUS,
                 sck=DISP_SCK,
@@ -113,10 +160,15 @@ class TWatchS3:
                 bl=DISP_BL,
             )
             self.display.init()
+            print("[S3] ST7789 init OK")
 
         # 7. FT6336U capacitive touch on separate I2C1 bus
         if init_touch:
             self.touch_i2c = I2C(1, scl=Pin(PIN_TOUCH_SCL), sda=Pin(PIN_TOUCH_SDA), freq=400_000)
+            try:
+                print("[S3] I2C1 touch:", [hex(a) for a in self.touch_i2c.scan()])
+            except Exception as e:
+                print("[S3] I2C1 scan err:", e)
             self.touch = FT6336U(self.touch_i2c, int_pin=PIN_TOUCH_INT)
 
     def sync_system_clock_from_rtc(self):
@@ -131,28 +183,76 @@ class TWatchS3:
         self.rtc.datetime((yr, mo, dy, wd, hr, mn, sc))
         RTC().datetime((yr, mo, dy, wd, hr, mn, sc, 0))
 
-    def enter_sleep_hw(self):
-        """Gate off display backlight LDO and DRV2605 haptic LDO while asleep."""
+    def enter_sleep_hw(self, wrist_wake=False, gnss_active=False):
+        """Gate off display backlight, haptics, ADCs, and unused IMU while asleep."""
+        if self.touch is not None:
+            self.touch.reset_state()
+
+        if self._drv_enabled and self.drv is not None:
+            try:
+                self.drv.standby()
+            except OSError:
+                pass
+        self._drv_enabled = False
+
+        if self.imu is not None and self.imu.ready:
+            if wrist_wake:
+                self.imu.resume()
+                self.imu.reset_wake_state()
+            else:
+                self.imu.disable()
+
         if self.pmu is not None:
             try:
                 self.pmu.set_ldo("ALDO2", 3300, False)  # Backlight rail OFF
                 self.pmu.set_ldo("BLDO2", 3300, False)  # DRV2605 EN OFF
-                self._drv_enabled = False
+                self.pmu.set_sleep_adcs(True)           # VBAT-only ADC (0x01)
             except OSError:
                 pass
 
     def exit_sleep_hw(self):
-        """Restore backlight LDO and DRV2605 haptic LDO on wake."""
+        """Restore backlight LDO, active ADCs, and suspend IMU while screen is awake."""
         if self.pmu is not None:
             try:
+                self.pmu.set_sleep_adcs(False)
                 self.pmu.set_ldo("ALDO2", 3300, True)
-                self.pmu.set_ldo("BLDO2", 3300, True)
-                time.sleep_ms(10)
-                if self.drv is not None:
-                    self.drv.init()
-                self._drv_enabled = True
             except OSError:
                 pass
+
+        if self.imu is not None and self.imu.ready:
+            self.imu.suspend()
+
+        if self.touch is not None:
+            self.touch.reset_state()
+
+    def configure_lightsleep_wake(self, lora_dio1_pin=None, wrist_wake=False):
+        """Configure ESP32-S3 RTC GPIO wakeups for hardware machine.lightsleep().
+
+        Wakes immediately on:
+        - PWR button (GPIO21 PMU_IRQ, active LOW via EXT0)
+        - LoRa SX1262 RX (GPIO9 DIO1, active HIGH via EXT1)
+        """
+        try:
+            import esp32
+        except ImportError:
+            return False
+
+        ok = False
+        try:
+            if self._pmu_irq_pin is not None and hasattr(esp32, "wake_on_ext0"):
+                esp32.wake_on_ext0(pin=self._pmu_irq_pin, level=esp32.WAKEUP_ALL_LOW)
+                ok = True
+        except Exception:
+            pass
+
+        try:
+            if lora_dio1_pin is not None and hasattr(esp32, "wake_on_ext1"):
+                esp32.wake_on_ext1(pins=(lora_dio1_pin,), level=esp32.WAKEUP_ANY_HIGH)
+                ok = True
+        except Exception:
+            pass
+
+        return ok
 
     def buzz(self, effect=FX_STRONG_CLICK):
         if self.drv is not None:
@@ -172,13 +272,15 @@ class TWatchS3:
     def buzz_click(self):
         self.buzz(FX_SHARP_CLICK)
 
-    def poll_button(self):
-        """Return 'pwr_short', 'pwr_long', or None (T-Watch-S3 has only the AXP2101 POWER button)."""
-        ev = self.pmu.poll_pwr_button()
-        if ev == "short":
-            return "pwr_short"
-        if ev == "long":
-            return "pwr_long"
+    def poll_button(self, force_pmu=False):
+        """Return 'pwr_short', 'pwr_long', or None (IRQ-gated on GPIO21 PMU_IRQ)."""
+        if force_pmu or self._pmu_irq_pending or self._pmu_irq_pin is None or self._pmu_irq_pin.value() == 0:
+            self._pmu_irq_pending = False
+            ev = self.pmu.poll_pwr_button()
+            if ev == "short":
+                return "pwr_short"
+            if ev == "long":
+                return "pwr_long"
         return None
 
     def lora_board_config(self):

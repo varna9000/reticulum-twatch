@@ -136,7 +136,19 @@ class RNodeBLEBridge:
         self._rx_chunks = []
         self._tx_frames = []
         self._adv_pending = False
+        self._low_power = False
+        self._enabled = False
         self._adv_interval_us = 100_000
+        self._evt_flag = asyncio.ThreadSafeFlag() if hasattr(asyncio, "ThreadSafeFlag") else None
+        self._wake_cb = None
+
+    def set_wake_callback(self, cb):
+        """Register an ISR-safe wakeup callback for pairing PIN / urgent BLE events."""
+        self._wake_cb = cb
+
+    def _signal(self):
+        if self._evt_flag is not None:
+            self._evt_flag.set()
 
     def start(self):
         self._ble.active(True)
@@ -161,21 +173,63 @@ class RNodeBLEBridge:
         except Exception:
             pass
 
+        self._enabled = True
         self._start_advertising()
+        self._signal()
+
+    def stop(self):
+        """Completely power down ESP32-S3 BLE controller & radio (0 mA, enables lightsleep)."""
+        self._enabled = False
+        self._adv_pending = False
+        if self._conn is not None:
+            try:
+                self._ble.gap_disconnect(self._conn)
+            except Exception:
+                pass
+            self._conn = None
+        try:
+            self._ble.gap_advertise(None)
+        except Exception:
+            pass
+        try:
+            self._ble.active(False)
+        except Exception:
+            pass
+        self.radio_state = RADIO_STATE_OFF
+        self.state.ble_connected = False
+        self.state.ble_radio_on = False
+        self.state.pairing_pin = None
+        self.state.dirty = True
+        self._tx_frames.clear()
+        self._rx_chunks.clear()
+        self._signal()
+        print("BLE STOPPED (radio off)")
+
+    def set_enabled(self, enabled):
+        if enabled:
+            if not self._enabled:
+                self.start()
+        else:
+            if self._enabled:
+                self.stop()
 
     def _start_advertising(self):
+        if not self._enabled:
+            return
         adv = _build_adv_payload((_NUS_UUID,), short_name=self.name[:8])
         resp = _build_scan_resp(self.name)
         self._ble.gap_advertise(self._adv_interval_us, adv_data=adv, resp_data=resp)
         print("BLE ADVERTISING:", self.name, "int=%dms" % (self._adv_interval_us // 1000))
 
     def set_low_power(self, enabled):
-        """Slow BLE advertising to 500 ms while asleep (100 ms when awake) if disconnected."""
-        new_int = 500_000 if enabled else 100_000
+        """Slow BLE advertising to 1000 ms while asleep (100 ms when awake) if disconnected."""
+        self._low_power = bool(enabled)
+        new_int = 1_000_000 if self._low_power else 100_000
         if new_int != self._adv_interval_us:
             self._adv_interval_us = new_int
-            if self._conn is None:
+            if self._enabled and self._conn is None:
                 self._adv_pending = True
+                self._signal()
 
     def _irq(self, event, data):
         if event == _IRQ_CENTRAL_CONNECT:
@@ -185,6 +239,7 @@ class RNodeBLEBridge:
             self.state.ble_connected = True
             self.state.pairing_pin = None
             self.state.dirty = True
+            self._signal()
             print("BLE CONNECT handle=%d" % conn_handle)
         elif event == _IRQ_CENTRAL_DISCONNECT:
             conn_handle, _, _ = data
@@ -197,12 +252,14 @@ class RNodeBLEBridge:
             self.state.dirty = True
             self._tx_frames.clear()
             self._adv_pending = True
+            self._signal()
         elif event == _IRQ_GATTS_WRITE:
             conn_handle, value_handle = data
             if value_handle == self._rx_handle:
                 chunk = self._ble.gatts_read(self._rx_handle)
                 if chunk:
                     self._rx_chunks.append(bytes(chunk))
+                    self._signal()
         elif event == _IRQ_MTU_EXCHANGED:
             _, mtu = data
             if mtu and mtu > 23:
@@ -213,10 +270,14 @@ class RNodeBLEBridge:
                 self.state.pairing_pin = passkey
                 self.state.dirty = True
                 self.state.wake_requested = True
+                if self._wake_cb is not None:
+                    self._wake_cb()
             elif action == 4:  # _PASSKEY_ACTION_NUMERIC_COMPARISON
                 self.state.pairing_pin = passkey
                 self.state.dirty = True
                 self.state.wake_requested = True
+                if self._wake_cb is not None:
+                    self._wake_cb()
                 try:
                     self._ble.gap_passkey(conn_handle, action, 1)
                 except Exception:
@@ -226,6 +287,7 @@ class RNodeBLEBridge:
         if self._conn is not None:
             if len(self._tx_frames) < 24:
                 self._tx_frames.append(frame_bytes)
+                self._signal()
 
     def send_rx_packet(self, pkt, rssi=None, snr=None):
         """Forward a received LoRa RNS packet to the connected phone over BLE KISS."""
@@ -354,8 +416,19 @@ class RNodeBLEBridge:
                 self.on_time_sync(ts, tz_min)
 
     async def run(self):
-        """Async pump: drain BLE RX chunks into KISS parser and send TX frames chunked to MTU."""
+        """Event-driven async pump: sleeps with zero polling until BLE IRQ or TX queue fires."""
+        _wait_for_ms = getattr(asyncio, "wait_for_ms", None)
         while True:
+            if not self._enabled:
+                if self._evt_flag is not None and _wait_for_ms is not None:
+                    try:
+                        await _wait_for_ms(self._evt_flag.wait(), 30_000)
+                    except asyncio.TimeoutError:
+                        pass
+                else:
+                    await asyncio.sleep_ms(500)
+                continue
+
             if self._adv_pending:
                 self._adv_pending = False
                 try:
@@ -384,6 +457,14 @@ class RNodeBLEBridge:
                             break
                     if i + max_chunk < len(frame):
                         await asyncio.sleep_ms(8)
+                continue
+
+            if self._adv_pending or self._rx_chunks or (self._conn is not None and self._tx_frames):
+                await asyncio.sleep_ms(0)
+            elif self._evt_flag is not None and _wait_for_ms is not None:
+                try:
+                    await _wait_for_ms(self._evt_flag.wait(), 10_000 if self._low_power else 2_000)
+                except asyncio.TimeoutError:
+                    pass
             else:
-                # Sleep longer when disconnected so ESP32-S3 idles cleanly
-                await asyncio.sleep_ms(25 if self._conn is not None else 150)
+                await asyncio.sleep_ms(25 if self._conn is not None else 250)

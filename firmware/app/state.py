@@ -17,6 +17,7 @@ class WatchState:
         self.haptics_on = True
         self.chimes_on = True
         self.wrist_wake_on = True
+        self.ble_on = True
         self.saved_lora = None   # dict of last phone-pushed LoRa params
         self.tz_offset_min = None  # optional signed UTC offset in minutes from BLE CMD_TIME
 
@@ -156,6 +157,12 @@ class WatchState:
         self.dirty = True
         return self.wrist_wake_on
 
+    def toggle_ble(self):
+        self.ble_on = not self.ble_on
+        self.save_prefs()
+        self.dirty = True
+        return self.ble_on
+
     def set_tz_offset_min(self, minutes):
         minutes = max(-720, min(840, int(minutes)))
         if self.tz_offset_min != minutes:
@@ -192,6 +199,8 @@ class WatchState:
                 self.chimes_on = d["chimes_on"]
             if isinstance(d.get("wrist_wake_on"), bool):
                 self.wrist_wake_on = d["wrist_wake_on"]
+            if isinstance(d.get("ble_on"), bool):
+                self.ble_on = d["ble_on"]
             lora = d.get("lora")
             if isinstance(lora, dict) and "freq_khz" in lora:
                 self.saved_lora = lora
@@ -209,6 +218,7 @@ class WatchState:
                 "haptics_on": self.haptics_on,
                 "chimes_on": self.chimes_on,
                 "wrist_wake_on": self.wrist_wake_on,
+                "ble_on": self.ble_on,
             }
             if self.saved_lora is not None:
                 payload["lora"] = self.saved_lora

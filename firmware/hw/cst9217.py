@@ -25,6 +25,12 @@ class CST9217:
         self.width = width
         self.height = height
         self._irq = Pin(int_pin, Pin.IN, Pin.PULL_UP) if int_pin is not None else None
+        self._irq_fired = False
+        if self._irq is not None:
+            try:
+                self._irq.irq(trigger=Pin.IRQ_FALLING, handler=self._on_irq)
+            except Exception:
+                pass
         self._cmd_read = bytes((_REG_READ_HI, _REG_READ_LO))
         self._cmd_ack = bytes((_REG_READ_HI, _REG_READ_LO, _ACK))
         self._buf = bytearray(15)
@@ -37,11 +43,22 @@ class CST9217:
         self._last_y = 0
         self._down_ms = 0
 
+    def _on_irq(self, pin):
+        self._irq_fired = True
+
     def has_irq(self):
         return self._irq is not None and self._irq.value() == 0
 
+    def reset_state(self):
+        self._down = False
+        self._irq_fired = False
+
     def read_point(self):
         """Return (x, y) of primary active touch point, or None if not touched."""
+        # Skip I2C polling completely while idle and no touch IRQ has fired
+        if self._irq is not None and not self._down and not self._irq_fired and not self.has_irq():
+            return None
+        self._irq_fired = False
         try:
             self.i2c.writeto(self.addr, self._cmd_read, False)
             self.i2c.readfrom_into(self.addr, self._buf)

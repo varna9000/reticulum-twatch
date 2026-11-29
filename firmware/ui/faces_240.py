@@ -190,12 +190,19 @@ class WatchUI:
         self.board.display.flush()
         self.state.dirty = False
 
+    def _get_datetime(self):
+        try:
+            return self.board.rtc.datetime()
+        except Exception:
+            tm = time.localtime()
+            return (tm[0], tm[1], tm[2], tm[6], tm[3], tm[4], tm[5])
+
     # =========================================================================
     # FACE 0A: FALLOUT PIP-BOY 3000 (240x240)
     # =========================================================================
     def _render_clock_fallout(self, fb):
         st = self.state
-        yr, mo, dy, wd, hr, mn, sc = self.board.rtc.datetime()
+        yr, mo, dy, wd, hr, mn, sc = self._get_datetime()
         _draw_pip_tabs_240(fb, 0)
 
         # Clock frame
@@ -235,7 +242,7 @@ class WatchUI:
     # =========================================================================
     def _render_clock_oblivion(self, fb):
         st = self.state
-        yr, mo, dy, wd, hr, mn, sc = self.board.rtc.datetime()
+        yr, mo, dy, wd, hr, mn, sc = self._get_datetime()
 
         # Subtle orbital ring behind clock
         draw_circle(fb, 120, 92, 74, DIM_HUD)
@@ -264,7 +271,7 @@ class WatchUI:
     # =========================================================================
     def _render_clock_classic(self, fb):
         st = self.state
-        yr, mo, dy, wd, hr, mn, sc = self.board.rtc.datetime()
+        yr, mo, dy, wd, hr, mn, sc = self._get_datetime()
 
         ble_col = BLUE if st.ble_connected else GRAY
         draw_text(fb, "BLE OK" if st.ble_connected else "BLE ADV", 10, 8, ble_col, 1)

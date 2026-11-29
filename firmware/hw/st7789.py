@@ -12,6 +12,7 @@ from micropython import const
 
 WIDTH = const(240)
 HEIGHT = const(240)
+_SPI_CHUNK = const(4096)  # Safe chunk size for ESP32-S3 Octal PSRAM SPI DMA
 
 
 class ST7789:
@@ -24,7 +25,7 @@ class ST7789:
         dc=38,
         rst=None,
         bl=45,
-        baudrate=26_000_000,
+        baudrate=20_000_000,
     ):
         self.width = WIDTH
         self.height = HEIGHT
@@ -86,20 +87,42 @@ class ST7789:
             time.sleep_ms(20)
             self._rst.value(1)
             time.sleep_ms(120)
+        else:
+            # Pulse CS cleanly to resync ST7789V3 SPI shift register when no HW RST pin exists
+            self._cs.value(1)
+            time.sleep_ms(5)
+            self._cs.value(0)
+            time.sleep_ms(5)
+            self._cs.value(1)
+            time.sleep_ms(5)
 
         self._cmd(0x01)           # SWRESET
-        time.sleep_ms(120)
+        time.sleep_ms(150)
         self._cmd(0x11)           # SLPOUT
-        time.sleep_ms(120)
+        time.sleep_ms(150)
         self._cmd(0x3A, b"\x55")  # COLMOD: 16-bit RGB565
+        time.sleep_ms(10)
         self._cmd(0x36, b"\x00")  # MADCTL: portrait RGB (flip to 0xC0 if panel is 180 deg rotated)
+        # Standard ST7789V3 panel timing & power registers (matches TFT_eSPI / LilyGoLib)
+        self._cmd(0xB2, b"\x0C\x0C\x00\x33\x33")  # PORCTRL
+        self._cmd(0xB7, b"\x35")                  # GCTRL
+        self._cmd(0xBB, b"\x19")                  # VCOMS
+        self._cmd(0xC0, b"\x2C")                  # LCMCTRL
+        self._cmd(0xC2, b"\x01")                  # VDVVRHEN
+        self._cmd(0xC3, b"\x12")                  # VRHS
+        self._cmd(0xC4, b"\x20")                  # VDVS
+        self._cmd(0xC6, b"\x0F")                  # FRCTRL2 (60 Hz)
+        self._cmd(0xD0, b"\xA4\xA1")              # PWCTRL1
         self._cmd(0x21)           # INVON (IPS panel requires inversion ON)
         self._cmd(0x13)           # NORON
-        self._set_window(0, 0, WIDTH - 1, HEIGHT - 1)
+        time.sleep_ms(10)
+        # Clear uninitialized power-on GRAM to black BEFORE turning display & backlight ON
+        self._asleep = False
+        self.fb.fill(0)
+        self.flush()
         self._cmd(0x29)           # DISPON
         time.sleep_ms(20)
         self.set_brightness(self._brightness)
-        self._asleep = False
 
     def set_brightness(self, level):
         level = max(0, min(255, int(level)))
@@ -152,8 +175,18 @@ class ST7789:
         w[3] = y1 & 0xFF
         self._cmd(0x2B, w)
 
+    def _write_chunked(self, mv, start, end):
+        spi_write = self._spi.write
+        pos = start
+        while pos < end:
+            nxt = pos + _SPI_CHUNK
+            if nxt > end:
+                nxt = end
+            spi_write(mv[pos:nxt])
+            pos = nxt
+
     def flush(self):
-        """Push the entire 240x240 framebuffer to the ST7789."""
+        """Push the entire 240x240 framebuffer to the ST7789 in DMA-safe chunks."""
         if self._asleep or self._spi is None:
             return
         self._set_window(0, 0, WIDTH - 1, HEIGHT - 1)
@@ -162,7 +195,7 @@ class ST7789:
         self._dc.value(0)
         self._spi.write(self._cmd1)
         self._dc.value(1)
-        self._spi.write(self._mv)
+        self._write_chunked(self._mv, 0, WIDTH * HEIGHT * 2)
         self._cs.value(1)
 
     def flush_rect(self, x, y, w, h):
@@ -185,7 +218,7 @@ class ST7789:
         if x0 == 0 and x1 == WIDTH - 1:
             start = y0 * WIDTH * 2
             end = (y1 + 1) * WIDTH * 2
-            self._spi.write(self._mv[start:end])
+            self._write_chunked(self._mv, start, end)
         else:
             row_bytes = (x1 - x0 + 1) * 2
             stride = WIDTH * 2

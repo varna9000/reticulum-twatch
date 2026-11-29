@@ -99,7 +99,7 @@ class TWatchS3:
         # 3. AXP2101 PMU: safe 100 mA charge limit (470 mAh battery) + S3 rails
         self.pmu = AXP2101(self.i2c)
         self.pmu.init_watch_s3()
-        time.sleep_ms(50)
+        time.sleep_ms(100)
         try:
             print(
                 "[S3] PMU id=0x%02x vbat=%dmV vbus=%dmV pct=%d%% ldo=0x%02x" % (

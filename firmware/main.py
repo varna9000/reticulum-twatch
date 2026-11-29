@@ -586,12 +586,40 @@ class WatchApp:
         await asyncio.gather(*tasks)
 
 
+def _show_fatal_on_screen(app, err):
+    try:
+        disp = getattr(getattr(app, "board", None), "display", None)
+        if disp is None or getattr(disp, "fb", None) is None:
+            return
+        fb = disp.fb
+        fb.fill(0)
+        msg = "BOOT ERROR: " + repr(err)
+        scale = 1 if disp.width <= 240 else 2
+        chars = max(16, (disp.width - 20) // (8 * scale))
+        y = 20 if disp.width <= 240 else 80
+        x = 10 if disp.width <= 240 else 30
+        for i in range(0, len(msg), chars):
+            line = msg[i:i + chars]
+            if scale == 1:
+                fb.text(line, x, y, 0xFFFF)
+            else:
+                from ui.gfx import draw_text
+                draw_text(fb, line, x, y, 0xFFFF, scale)
+            y += 12 * scale
+            if y > disp.height - 20:
+                break
+        disp.flush()
+    except Exception:
+        pass
+
+
 def start():
     if WatchBoard.HAS_BOOT_BTN:
         # Hold BOOT (GPIO0) right after reset to stay in MicroPython REPL (safe mode)
         if machine.Pin(0, machine.Pin.IN, machine.Pin.PULL_UP).value() == 0:
             print("SAFE MODE (BOOT held) - skipping WatchApp")
             return
+    app = None
     try:
         app = WatchApp()
         asyncio.run(app.run())
@@ -599,6 +627,7 @@ def start():
         print("FATAL WATCH ERROR:", repr(e))
         if hasattr(sys, "print_exception"):
             sys.print_exception(e)
+        _show_fatal_on_screen(app, e)
         raise
 
 

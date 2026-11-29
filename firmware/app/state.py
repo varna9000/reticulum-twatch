@@ -56,6 +56,8 @@ class WatchState:
         # list of dict {sender, title, body, ts, unread}
         self.alerts = []
         self.unread_count = 0
+        self.active_alert = None  # currently opened full-screen alert dict, or None
+        self.alert_scroll = 0     # top visible line index in full-screen alert view
 
         # Active modal toast: (title, body, expire_ticks_ms) or None
         self.toast = None
@@ -122,6 +124,31 @@ class WatchState:
             a["unread"] = False
         self.unread_count = 0
         self.dirty = True
+
+    def open_alert(self, alert):
+        if alert is None:
+            return
+        alert["unread"] = False
+        self.unread_count = sum(1 for a in self.alerts if a["unread"])
+        self.active_alert = alert
+        self.alert_scroll = 0
+        self.dirty = True
+
+    def close_alert(self):
+        if self.active_alert is not None:
+            self.active_alert = None
+            self.alert_scroll = 0
+            self.dirty = True
+
+    def scroll_alert(self, delta, max_scroll):
+        if self.active_alert is None:
+            return False
+        new_pos = max(0, min(max_scroll, self.alert_scroll + delta))
+        if new_pos != self.alert_scroll:
+            self.alert_scroll = new_pos
+            self.dirty = True
+            return True
+        return False
 
     def cycle_theme(self):
         idx = (THEMES.index(self.theme) + 1) % len(THEMES) if self.theme in THEMES else 0

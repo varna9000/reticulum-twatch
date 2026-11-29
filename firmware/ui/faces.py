@@ -17,6 +17,7 @@ from app.state import BRIGHTNESS_NAMES
 from .gfx import (
     draw_text,
     draw_text_centered,
+    wrap_text,
     draw_big_clock,
     draw_thin_clock,
     draw_classic_clock,
@@ -63,6 +64,35 @@ class WatchUI:
             self.state.mark_all_read()
         self.state.dirty = True
 
+    ALERT_LINE_CHARS = 14
+    ALERT_VISIBLE_LINES = 11
+    ALERT_SCROLL_STEP = 5
+
+    def handle_alerts_tap(self, x, y):
+        if self.face != 2 or not self.state.alerts:
+            return None
+        if 22 <= x <= 388:
+            for i in range(min(3, len(self.state.alerts))):
+                top = 72 + i * 104
+                if top <= y <= top + 96:
+                    return i
+        return None
+
+    def is_alert_close_tap(self, x, y):
+        return y >= 418
+
+    def alert_wrapped_lines(self, alert):
+        body = (alert.get("body") or "") if isinstance(alert, dict) else ""
+        return wrap_text(body if body else "(empty)", self.ALERT_LINE_CHARS)
+
+    def scroll_alert(self, direction):
+        alert = self.state.active_alert
+        if alert is None:
+            return False
+        lines = self.alert_wrapped_lines(alert)
+        max_scroll = max(0, len(lines) - self.ALERT_VISIBLE_LINES)
+        return self.state.scroll_alert(direction * self.ALERT_SCROLL_STEP, max_scroll)
+
     def handle_settings_tap(self, x, y):
         if self.face == 3:
             if 78 <= y <= 176:
@@ -93,9 +123,11 @@ class WatchUI:
         fb = self.board.display.fb
         fb.fill(BLACK)
 
-        # Full-screen Watch ID QR view (when tapped from Clock or Alerts)
+        # Full-screen Watch ID QR view or full-screen message viewer
         if self.state.show_qr and self.state.watch_qr is not None:
             self._render_qr_screen(fb)
+        elif self.state.active_alert is not None:
+            self._render_alert_detail(fb, self.state.active_alert)
         elif self.face == 0:
             if self.state.theme == "oblivion":
                 self._render_clock_oblivion(fb)
@@ -442,7 +474,8 @@ class WatchUI:
                 else:
                     draw_card(fb, 22, y, 366, 96, DGRAY, col)
                 hdr = (a["title"] or a["sender"])[:14]
-                body = (a["body"] or "")[:14]
+                raw_body = (a["body"] or "").replace("\r", " ").replace("\n", " ")
+                body = (raw_body[:12] + "..") if len(raw_body) > 14 else raw_body
                 draw_text(fb, hdr, 34, y + 12, accent, 3)
                 draw_text(fb, body, 34, y + 50, val_col, 3)
                 y += 104
@@ -450,9 +483,60 @@ class WatchUI:
         h = st.watch_hash_hex
         if h:
             draw_text_centered(fb, "ID " + h[:12], 392, PIP_BRIGHT if fo else (ICE if ob else CYAN), 2)
-            draw_text_centered(fb, "Tap ID for QR" if st.alerts else "Scan in phone app", 422, sub, 2)
+            draw_text_centered(fb, "Tap msg or ID->QR" if st.alerts else "Scan in phone app", 422, sub, 2)
 
         self._dots(fb, 2)
+
+    def _render_alert_detail(self, fb, alert):
+        st = self.state
+        th = st.theme
+        ob = (th == "oblivion")
+        fo = (th == "fallout")
+        accent = PIP_WARN if fo else (OB_AMBER if ob else AMBER)
+        sub = PIP_MID if fo else (TEAL if ob else GRAY)
+        val_col = PIP_HI if fo else WHITE
+        border_col = PIP_MID if fo else (TEAL if ob else BLUE)
+        track_col = PIP_DARK if fo else (DIM_HUD if ob else DGRAY)
+
+        lines = self.alert_wrapped_lines(alert)
+        total = len(lines)
+        vis = self.ALERT_VISIBLE_LINES
+        max_scroll = max(0, total - vis)
+        scroll = max(0, min(max_scroll, st.alert_scroll))
+        st.alert_scroll = scroll
+
+        # Top safe band (x=62..348, y=22..68): clean frameless header + scroll indicator
+        hdr = (alert.get("title") or alert.get("sender") or "MESSAGE")[:11]
+        if total > vis:
+            draw_text_centered(fb, hdr, 22, accent, 3)
+            end_ln = min(total, scroll + vis)
+            up_m = "^ " if scroll > 0 else "  "
+            dn_m = " v" if scroll < max_scroll else "  "
+            meta = "%s%d-%d/%d%s" % (up_m, scroll + 1, end_ln, total, dn_m)
+            draw_text_centered(fb, meta, 50, sub, 2)
+        else:
+            draw_text_centered(fb, hdr, 30, accent, 3)
+        fb.hline(66, 68, 278, track_col)
+
+        # Middle body area (x=22..388, y=76..400): frameless large scale=3 body text (11 lines)
+        y = 76
+        for line in lines[scroll:scroll + vis]:
+            if line:
+                draw_text(fb, line, 26, y, val_col, 3)
+            y += 30
+
+        # Thin scrollbar on right edge only when scrollable
+        if total > vis:
+            track_x, track_y, track_w, track_h = 380, 78, 4, 324
+            fb.fill_rect(track_x, track_y, track_w, track_h, track_col)
+            thumb_h = max(24, (track_h * vis) // total)
+            thumb_y = track_y + ((track_h - thumb_h) * scroll) // max_scroll
+            fb.fill_rect(track_x, thumb_y, track_w, thumb_h, accent)
+
+        # Bottom CLOSE button centered between corner arcs (x=104..306, y=430..482)
+        fb.hline(66, 418, 278, track_col)
+        fb.rect(104, 430, 202, 52, border_col)
+        draw_text_centered(fb, "CLOSE", 444, accent, 3)
 
     def _render_qr_screen(self, fb):
         st = self.state

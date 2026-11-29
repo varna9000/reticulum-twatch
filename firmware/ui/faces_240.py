@@ -15,6 +15,7 @@ from app.state import BRIGHTNESS_NAMES
 from .gfx import (
     draw_text,
     draw_text_centered,
+    wrap_text,
     draw_big_digit,
     draw_card,
     draw_page_dots,
@@ -100,6 +101,35 @@ class WatchUI:
             self.state.mark_all_read()
         self.state.dirty = True
 
+    ALERT_LINE_CHARS = 26
+    ALERT_VISIBLE_LINES = 13
+    ALERT_SCROLL_STEP = 5
+
+    def handle_alerts_tap(self, x, y):
+        if self.face != 2 or not self.state.alerts:
+            return None
+        if 10 <= x <= 230:
+            for i in range(min(3, len(self.state.alerts))):
+                top = 32 + i * 48
+                if top <= y <= top + 44:
+                    return i
+        return None
+
+    def is_alert_close_tap(self, x, y):
+        return y >= 192
+
+    def alert_wrapped_lines(self, alert):
+        body = (alert.get("body") or "") if isinstance(alert, dict) else ""
+        return wrap_text(body if body else "(empty)", self.ALERT_LINE_CHARS)
+
+    def scroll_alert(self, direction):
+        alert = self.state.active_alert
+        if alert is None:
+            return False
+        lines = self.alert_wrapped_lines(alert)
+        max_scroll = max(0, len(lines) - self.ALERT_VISIBLE_LINES)
+        return self.state.scroll_alert(direction * self.ALERT_SCROLL_STEP, max_scroll)
+
     def handle_settings_tap(self, x, y):
         if self.face == 3:
             if 34 <= y <= 82:
@@ -130,6 +160,8 @@ class WatchUI:
 
         if self.state.show_qr and self.state.watch_qr is not None:
             self._render_qr_screen(fb)
+        elif self.state.active_alert is not None:
+            self._render_alert_detail(fb, self.state.active_alert)
         elif self.face == 0:
             if self.state.theme == "oblivion":
                 self._render_clock_oblivion(fb)
@@ -326,7 +358,9 @@ class WatchUI:
             for item in st.alerts[:3]:
                 fb.rect(10, y, 220, 44, c_mid)
                 draw_text(fb, (item.get("title") or item.get("sender") or "")[:24], 16, y + 6, c_accent, 1)
-                draw_text(fb, (item.get("body") or "")[:24], 16, y + 24, c_hi, 1)
+                raw_body = (item.get("body") or "").replace("\r", " ").replace("\n", " ")
+                body = (raw_body[:22] + "..") if len(raw_body) > 24 else raw_body
+                draw_text(fb, body, 16, y + 24, c_hi, 1)
                 y += 48
 
         # Bottom Watch ID card (tap for QR)
@@ -335,6 +369,51 @@ class WatchUI:
         draw_text(fb, (st.watch_hash_hex or "...")[:24], 16, 202, c_hi, 1)
 
         self._dots(fb, 2)
+
+    def _render_alert_detail(self, fb, alert):
+        st = self.state
+        th = st.theme
+        if th == "fallout":
+            c_hi, c_mid, c_accent, c_track = PIP_HI, PIP_MID, PIP_WARN, PIP_DARK
+        elif th == "oblivion":
+            c_hi, c_mid, c_accent, c_track = WHITE, TEAL, ICE, DIM_HUD
+        else:
+            c_hi, c_mid, c_accent, c_track = WHITE, GRAY, CYAN, DGRAY
+
+        lines = self.alert_wrapped_lines(alert)
+        total = len(lines)
+        vis = self.ALERT_VISIBLE_LINES
+        max_scroll = max(0, total - vis)
+        scroll = max(0, min(max_scroll, st.alert_scroll))
+        st.alert_scroll = scroll
+
+        # Header
+        hdr = (alert.get("title") or alert.get("sender") or "MESSAGE")[:20]
+        draw_text(fb, hdr, 8, 6, c_accent, 1)
+        if total > vis:
+            pos = "%d/%d" % (scroll + 1, total)
+            draw_text(fb, pos, max(168, 232 - len(pos) * 8), 6, c_mid, 1)
+        fb.hline(6, 18, 228, c_mid)
+
+        # Body area (y=22..188), frameless
+        y = 26
+        for line in lines[scroll:scroll + vis]:
+            if line:
+                draw_text(fb, line, 10, y, c_hi, 1)
+            y += 12
+
+        # Scrollbar when scrollable
+        if total > vis:
+            track_x, track_y, track_w, track_h = 230, 24, 3, 160
+            fb.fill_rect(track_x, track_y, track_w, track_h, c_track)
+            thumb_h = max(14, (track_h * vis) // total)
+            thumb_y = track_y + ((track_h - thumb_h) * scroll) // max_scroll
+            fb.fill_rect(track_x, thumb_y, track_w, thumb_h, c_accent)
+
+        # Bottom CLOSE button (y=196..232)
+        fb.hline(6, 190, 228, c_track)
+        fb.rect(50, 196, 140, 34, c_accent)
+        draw_text_centered(fb, "CLOSE", 205, c_hi, 2, width=240)
 
     # =========================================================================
     # FACE 3: CFG — DISPLAY & AUDIO (240x240)

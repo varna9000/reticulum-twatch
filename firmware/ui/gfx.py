@@ -48,6 +48,41 @@ def draw_text_centered(fb, text, cy, color, scale=2, width=410):
     draw_text(fb, text, max(0, (width - tw) // 2), cy, color, scale)
 
 
+def wrap_text(text, max_chars):
+    """Word-wrap text into lines of at most max_chars printable ASCII characters."""
+    if max_chars <= 0:
+        return []
+    if not text:
+        return [""]
+    s = str(text).replace("\r\n", "\n").replace("\r", "\n").replace("\t", " ")
+    lines = []
+    for para in s.split("\n"):
+        clean = "".join(c for c in para if 32 <= ord(c) <= 126)
+        if not clean:
+            lines.append("")
+            continue
+        cur = ""
+        for word in clean.split(" "):
+            if not word:
+                continue
+            while len(word) > max_chars:
+                if cur:
+                    lines.append(cur)
+                    cur = ""
+                lines.append(word[:max_chars])
+                word = word[max_chars:]
+            if not cur:
+                cur = word
+            elif len(cur) + 1 + len(word) <= max_chars:
+                cur = cur + " " + word
+            else:
+                lines.append(cur)
+                cur = word
+        if cur:
+            lines.append(cur)
+    return lines if lines else [""]
+
+
 def draw_big_digit(fb, ch, x, y, w, h, t, color):
     """Draw a clean rounded-look 7-segment digit at (x, y) of size (w, h), thickness t."""
     if ch == ":":

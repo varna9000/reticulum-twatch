@@ -373,7 +373,23 @@ class WatchApp:
                 if g is not None:
                     kind, tx, ty = g
                     self._touch_activity()
-                    if kind == GESTURE_RIGHT:
+                    if self.state.active_alert is not None:
+                        if self.state.toast is not None and kind == GESTURE_TAP:
+                            self.state.toast = None
+                            self.state.dirty = True
+                        elif kind in (GESTURE_LEFT, GESTURE_RIGHT):
+                            self.state.close_alert()
+                            self._feedback_tap()
+                        elif kind == GESTURE_UP:
+                            if self.ui.scroll_alert(1):
+                                self._feedback_tap()
+                        elif kind == GESTURE_DOWN:
+                            if self.ui.scroll_alert(-1):
+                                self._feedback_tap()
+                        elif kind == GESTURE_TAP and self.ui.is_alert_close_tap(tx, ty):
+                            self.state.close_alert()
+                            self._feedback_tap()
+                    elif kind == GESTURE_RIGHT:
                         self.ui.next_face()
                         self._feedback_tap()
                     elif kind == GESTURE_LEFT:
@@ -391,12 +407,17 @@ class WatchApp:
                         elif self.state.toast is not None:
                             self.state.toast = None
                             self.state.dirty = True
-                        elif self.ui.face == 2 and ty >= self.board.QR_TAP_Y_MIN and self.state.watch_qr is not None:
-                            self.state.show_qr = True
-                            self.state.dirty = True
-                            self._feedback_tap()
                         elif self.ui.face == 2:
-                            self.state.mark_all_read()
+                            idx = self.ui.handle_alerts_tap(tx, ty)
+                            if idx is not None:
+                                self.state.open_alert(self.state.alerts[idx])
+                                self._feedback_tap()
+                            elif ty >= self.board.QR_TAP_Y_MIN and self.state.watch_qr is not None:
+                                self.state.show_qr = True
+                                self.state.dirty = True
+                                self._feedback_tap()
+                            else:
+                                self.state.mark_all_read()
                         elif self.ui.face in (3, 4):
                             act = self.ui.handle_settings_tap(tx, ty)
                             if act == "toggle_theme":

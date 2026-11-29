@@ -314,19 +314,19 @@ class WatchUI:
         draw_battery_slim(fb, 238, 29, st.bat_pct, st.charging, st.usb_power,
                           frame_col=CL_SLATE, fill_norm=CL_GREEN, text_col=CL_SILVER, chg_col=CL_GOLD)
 
-        # Centered date above hero clock (y=112)
+        # Larger centered date above hero clock (scale=3, y=104..128)
         wname = _WDAYS[wd % 7] if 0 <= wd <= 6 else "---"
         mname = _MONTHS[mo] if 1 <= mo <= 12 else "---"
         rest_d = "%02d %s" % (dy, mname)
-        date_x = (410 - (len(wname) + 1 + len(rest_d)) * 16) // 2
-        draw_text(fb, wname, date_x, 112, CL_CYAN, 2)
-        draw_text(fb, rest_d, date_x + (len(wname) + 1) * 16, 112, CL_SILVER, 2)
+        date_x = (410 - (len(wname) + 1 + len(rest_d)) * 24) // 2
+        draw_text(fb, wname, date_x, 104, CL_CYAN, 3)
+        draw_text(fb, rest_d, date_x + (len(wname) + 1) * 24, 104, CL_SILVER, 3)
 
         # Commanding 72x132 chamfered platinum hero clock (y=152..284)
         draw_classic_clock(fb, "%02d:%02d" % (hr, mn), 28, 152, CL_WHITE, CL_CYAN, (sc % 2) == 0)
 
-        # Whisper-thin 60s chronometer bar + :SS (y=314..332, x=56..354)
-        tx, ty, tw = 56, 322, 238
+        # Whisper-thin 60s chronometer bar + :SS (y=306..324, x=56..354)
+        tx, ty, tw = 56, 314, 238
         fb.hline(tx, ty, tw, CL_HAIR)
         for i in range(5):
             fb.vline(tx + (i * tw) // 4, ty - 3, 7, CL_SLATE)
@@ -335,13 +335,22 @@ class WatchUI:
             fb.fill_rect(tx, ty - 1, prog_w, 3, CL_CYAN)
         pip_x = max(tx, min(tx + tw - 3, tx + prog_w - 1))
         fb.fill_rect(pip_x, ty - 3, 3, 7, CL_WHITE)
-        draw_text(fb, ":", 306, 314, CL_SLATE, 2)
-        draw_text(fb, "%02d" % sc, 322, 314, CL_SILVER, 2)
+        draw_text(fb, ":", 306, 306, CL_SLATE, 2)
+        draw_text(fb, "%02d" % sc, 322, 306, CL_SILVER, 2)
 
-        # Bottom minimalist LoRa strip (y=382..444, x=56..354)
-        fb.hline(95, 382, 220, CL_HAIR)
-        freq_s = "%.1fMHz" % (st.freq_khz / 1000.0)
-        rssi_s = ("%ddB" % st.last_rssi) if st.last_rssi is not None else "IDLE"
+        # Bottom LoRa strip with larger scale=3 numbers + baseline-aligned scale=2 units
+        fb.hline(95, 352, 220, CL_HAIR)
+        freq_num = "%.1f" % (st.freq_khz / 1000.0)
+        freq_unit = "MHz"
+        freq_w = len(freq_num) * 24 + len(freq_unit) * 16
+        if st.last_rssi is not None:
+            rssi_num = "%d" % st.last_rssi
+            rssi_unit = "dB"
+            rssi_w = len(rssi_num) * 24 + len(rssi_unit) * 16
+        else:
+            rssi_num = "IDLE"
+            rssi_unit = ""
+            rssi_w = len(rssi_num) * 24
         if st.last_rssi is None:
             rssi_col = CL_SLATE
         elif st.last_rssi >= -90:
@@ -352,14 +361,21 @@ class WatchUI:
             rssi_col = CL_GOLD
         else:
             rssi_col = CL_RED
-        row1_w = 33 + 10 + len(freq_s) * 16 + 12 + len(rssi_s) * 16
-        row1_x = max(56, (410 - row1_w) // 2)
-        draw_signal_bars(fb, row1_x, 395, st.last_rssi, off_col=CL_HAIR, green_col=CL_GREEN, amber_col=CL_GOLD, red_col=CL_RED)
-        draw_text(fb, freq_s, row1_x + 43, 399, CL_WHITE, 2)
-        draw_text(fb, rssi_s, row1_x + 43 + len(freq_s) * 16 + 12, 399, rssi_col, 2)
+        row1_gap = 18
+        row1_w = 33 + 10 + freq_w + row1_gap + rssi_w
+        row1_x = max(24, (410 - row1_w) // 2)
+        draw_signal_bars(fb, row1_x, 367, st.last_rssi, off_col=CL_HAIR, green_col=CL_GREEN, amber_col=CL_GOLD, red_col=CL_RED)
+        fx = row1_x + 43
+        draw_text(fb, freq_num, fx, 368, CL_WHITE, 3)
+        draw_text(fb, freq_unit, fx + len(freq_num) * 24, 375, CL_SILVER, 2)
+        rx = fx + freq_w + row1_gap
+        draw_text(fb, rssi_num, rx, 368, rssi_col, 3)
+        if rssi_unit:
+            draw_text(fb, rssi_unit, rx + len(rssi_num) * 24, 375, rssi_col, 2)
 
-        sub_s = ("RX %d  TX %d" % (st.rx_count, st.tx_count)) if st.last_rssi is not None else ("NF %d  RX %d" % (st.noise_floor, st.rx_count))
-        draw_text_centered(fb, sub_s, 428, CL_SLATE, 2)
+        sub_s = ("RX %d TX %d" % (st.rx_count, st.tx_count)) if st.last_rssi is not None else ("NF%d RX %d" % (st.noise_floor, st.rx_count))
+        sub_scale = 3 if len(sub_s) <= 12 else 2
+        draw_text_centered(fb, sub_s, 416 if sub_scale == 3 else 420, CL_SLATE, sub_scale)
 
         self._dots(fb, 0)
 

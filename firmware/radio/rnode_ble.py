@@ -489,9 +489,14 @@ class RNodeBLEBridge:
             return
         if rssi is not None:
             val = max(0, min(255, int(rssi) + RSSI_OFFSET))
+            # Reference RNodeInterface reads CMD_STAT_RSSI/SNR as raw single bytes (no KISS unescape)
+            if val in (FEND, FESC):
+                val -= 1
             self.queue_frame(kiss_frame(CMD_STAT_RSSI, bytes((val,))))
         if snr is not None:
             sval = max(-128, min(127, int(snr * 4))) & 0xFF
+            if sval in (FEND, FESC):
+                sval -= 1
             self.queue_frame(kiss_frame(CMD_STAT_SNR, bytes((sval,))))
         self.queue_frame(kiss_frame(CMD_DATA, pkt))
 
@@ -666,19 +671,27 @@ class RNodeBLEBridge:
 
             if self._conn is not None and self._tx_frames:
                 frame = self._tx_frames.pop(0)
-                max_chunk = max(20, min(self._mtu - 3, 240))
+                max_chunk = max(20, min(self._mtu - 3, 244))
                 for i in range(0, len(frame), max_chunk):
                     if self._conn is None:
                         break
-                    try:
-                        self._ble.gatts_notify(self._conn, self._tx_handle, frame[i:i + max_chunk])
-                    except OSError:
-                        await asyncio.sleep_ms(15)
-                        try:
-                            if self._conn is not None:
-                                self._ble.gatts_notify(self._conn, self._tx_handle, frame[i:i + max_chunk])
-                        except OSError:
+                    chunk = frame[i:i + max_chunk]
+                    sent = False
+                    last_err = None
+                    for attempt in range(6):
+                        if self._conn is None:
                             break
+                        try:
+                            self._ble.gatts_notify(self._conn, self._tx_handle, chunk)
+                            sent = True
+                            break
+                        except OSError as e:
+                            last_err = e
+                            await asyncio.sleep_ms(20 + attempt * 15)
+                    if not sent:
+                        if self._conn is not None:
+                            print("BLE notify drop off=%d/%d err=%s" % (i, len(frame), last_err))
+                        break
                     if i + max_chunk < len(frame):
                         await asyncio.sleep_ms(8)
                 continue

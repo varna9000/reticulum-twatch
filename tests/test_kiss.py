@@ -111,6 +111,16 @@ class TestRNodeKISS(unittest.TestCase):
         self.assertEqual(self.bridge._tx_frames[1], kiss_frame(CMD_STAT_SNR, bytes([int(7.5 * 4)])))
         self.assertEqual(self.bridge._tx_frames[2], kiss_frame(CMD_DATA, b"\xAA\xBB\xC0\xDB"))
 
+        # Guard: SNR=-16.0 (-64 -> 0xC0=FEND) and SNR=-9.25 (-37 -> 0xDB=FESC) must stay 4-byte unescaped frames
+        self.bridge._tx_frames.clear()
+        self.bridge.send_rx_packet(b"\x01", rssi=-80, snr=-16.0)
+        self.assertEqual(len(self.bridge._tx_frames[1]), 4)
+        self.assertEqual(self.bridge._tx_frames[1][2], 0xBF)
+        self.bridge._tx_frames.clear()
+        self.bridge.send_rx_packet(b"\x01", rssi=-80, snr=-9.25)
+        self.assertEqual(len(self.bridge._tx_frames[1]), 4)
+        self.assertEqual(self.bridge._tx_frames[1][2], 0xDA)
+
     def test_cmd_time_sync(self):
         # Reject stale timestamps <= 1_700_000_000
         self.bridge._feed_kiss(kiss_frame(CMD_TIME, struct.pack(">I", 1_600_000_000)))

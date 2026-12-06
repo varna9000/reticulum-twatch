@@ -165,7 +165,8 @@ class HybridLoRaInterface(LoRaInterface):
                         if hasattr(rx, "rssi"):
                             self.rssi = rx.rssi
                         if hasattr(rx, "snr"):
-                            self.snr = rx.snr
+                            # lora-sx126x reports rx.snr in 0.25 dB units (signed); convert to dB
+                            self.snr = rx.snr / 4.0
                         if hasattr(rx, "valid_crc") and not rx.valid_crc:
                             log("LoRa CRC fail, discarding", LOG_DEBUG)
                         else:

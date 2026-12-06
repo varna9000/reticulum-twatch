@@ -245,6 +245,12 @@ class RNodeBLEBridge:
 
         self._ble.irq(self._irq)
         ((self._tx_handle, self._rx_handle),) = self._ble.gatts_register_services((_NUS_SVC,))
+        # Re-apply gap_name AFTER gatts_register_services() because NimBLE's ble_svc_gap_init()
+        # resets the GATT Device Name (0x2A00) back to "MPY ESP32" (which iOS caches on bonding).
+        try:
+            self._ble.config(gap_name=self.name)
+        except Exception:
+            pass
         try:
             self._ble.gatts_set_buffer(self._rx_handle, 512, True)
             self._ble.gatts_set_buffer(self._tx_handle, 512, False)

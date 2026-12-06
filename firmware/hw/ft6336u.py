@@ -50,11 +50,13 @@ class FT6336U:
         self._buf = bytearray(5)
 
         self._down = False
+        self._swiped = False
         self._start_x = 0
         self._start_y = 0
         self._last_x = 0
         self._last_y = 0
         self._down_ms = 0
+        self._last_seen_ms = 0
 
     def _on_irq(self, pin):
         self._irq_fired = True
@@ -64,7 +66,27 @@ class FT6336U:
 
     def reset_state(self):
         self._down = False
+        self._swiped = False
         self._irq_fired = False
+
+    def sleep(self):
+        """Put FT6336U into low-power Monitor mode (safe without HW RST pin on T-Watch-S3)."""
+        self.reset_state()
+        try:
+            self.i2c.writeto_mem(self.addr, 0x86, b"\x01")  # CTRL: auto-switch to monitor
+            self.i2c.writeto_mem(self.addr, 0x87, b"\x01")  # TIMEENTERMONITOR: 1 s
+            self.i2c.writeto_mem(self.addr, 0x89, b"\x28")  # PERIODMONITOR: slow scan
+            self.i2c.writeto_mem(self.addr, 0xA5, b"\x01")  # PMODE: Monitor (low power)
+        except OSError:
+            pass
+
+    def wake(self):
+        """Restore FT6336U active touch scanning mode."""
+        self.reset_state()
+        try:
+            self.i2c.writeto_mem(self.addr, 0xA5, b"\x00")  # PMODE: Active
+        except OSError:
+            pass
 
     def read_point(self):
         """Return (x, y) of primary active touch point, or None if not touched."""
@@ -79,29 +101,51 @@ class FT6336U:
         return parse_ft6336_point(self._buf, self.width, self.height)
 
     def poll_gesture(self):
-        """Poll touch state and return (gesture, x, y) on finger release, else None."""
+        """Poll touch state; triggers swipes immediately mid-drag and taps on release."""
         pt = self.read_point()
         now = time.ticks_ms()
         if pt is not None:
             x, y = pt
+            self._last_seen_ms = now
             if not self._down:
                 self._down = True
+                self._swiped = False
                 self._start_x = x
                 self._start_y = y
                 self._down_ms = now
             self._last_x = x
             self._last_y = y
+            if not self._swiped:
+                dx = x - self._start_x
+                dy = y - self._start_y
+                adx = abs(dx)
+                ady = abs(dy)
+                if adx >= 32 and adx * 4 >= ady * 5:
+                    self._swiped = True
+                    return (GESTURE_RIGHT if dx > 0 else GESTURE_LEFT, x, y)
+                if ady >= 32 and ady * 4 >= adx * 5:
+                    self._swiped = True
+                    return (GESTURE_DOWN if dy > 0 else GESTURE_UP, x, y)
             return None
 
-        if self._down:
-            self._down = False
-            dx = self._last_x - self._start_x
-            dy = self._last_y - self._start_y
-            adx = abs(dx)
-            ady = abs(dy)
-            if adx > 32 and adx > ady:
-                return (GESTURE_RIGHT if dx > 0 else GESTURE_LEFT, self._last_x, self._last_y)
-            if ady > 32 and ady > adx:
-                return (GESTURE_DOWN if dy > 0 else GESTURE_UP, self._last_x, self._last_y)
-            return (GESTURE_TAP, self._last_x, self._last_y)
-        return None
+        if not self._down:
+            return None
+
+        if time.ticks_diff(now, self._last_seen_ms) < 55:
+            return None
+
+        was_swiped = self._swiped
+        self._down = False
+        self._swiped = False
+        if was_swiped:
+            return None
+
+        dx = self._last_x - self._start_x
+        dy = self._last_y - self._start_y
+        adx = abs(dx)
+        ady = abs(dy)
+        if adx >= 22 and adx > ady:
+            return (GESTURE_RIGHT if dx > 0 else GESTURE_LEFT, self._last_x, self._last_y)
+        if ady >= 22 and ady > adx:
+            return (GESTURE_DOWN if dy > 0 else GESTURE_UP, self._last_x, self._last_y)
+        return (GESTURE_TAP, self._last_x, self._last_y)

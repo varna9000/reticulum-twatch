@@ -3,7 +3,10 @@
 Compatible with Reticulum RNodeInterface over BLE (Sideband, Columba, ReticaMsgr, MeshChat).
 """
 
+import binascii
+import json
 import struct
+import time
 import bluetooth
 import uasyncio as asyncio
 from micropython import const
@@ -16,12 +19,27 @@ _NUS_TX   = (bluetooth.UUID("6E400003-B5A3-F393-E0A9-E50E24DCCA9E"),
              bluetooth.FLAG_NOTIFY)
 _NUS_SVC  = (_NUS_UUID, (_NUS_TX, _NUS_RX))
 
+# Standard Bluetooth Current Time Service (natively exposed by iOS & CTS-enabled phones)
+_CTS_SVC_UUID  = bluetooth.UUID(0x1805)
+_CTS_TIME_UUID = bluetooth.UUID(0x2A2B)
+
 # BLE IRQ events
-_IRQ_CENTRAL_CONNECT    = const(1)
-_IRQ_CENTRAL_DISCONNECT = const(2)
-_IRQ_GATTS_WRITE        = const(3)
-_IRQ_MTU_EXCHANGED      = const(21)
-_IRQ_PASSKEY_ACTION     = const(31)
+_IRQ_CENTRAL_CONNECT             = const(1)
+_IRQ_CENTRAL_DISCONNECT          = const(2)
+_IRQ_GATTS_WRITE                 = const(3)
+_IRQ_GATTC_SERVICE_RESULT        = const(9)
+_IRQ_GATTC_SERVICE_DONE          = const(10)
+_IRQ_GATTC_CHARACTERISTIC_RESULT = const(11)
+_IRQ_GATTC_CHARACTERISTIC_DONE   = const(12)
+_IRQ_GATTC_READ_RESULT           = const(15)
+_IRQ_GATTC_READ_DONE             = const(16)
+_IRQ_MTU_EXCHANGED               = const(21)
+_IRQ_ENCRYPTION_UPDATE           = const(28)
+_IRQ_GET_SECRET                  = const(29)
+_IRQ_SET_SECRET                  = const(30)
+_IRQ_PASSKEY_ACTION              = const(31)
+
+_BONDS_PATH = "/rns/ble_bonds.json"
 
 # KISS framing constants (matches RNode_Firmware Framing.h)
 FEND  = const(0xC0)
@@ -107,20 +125,52 @@ def _build_scan_resp(name):
     return bytes((len(nb) + 1, 0x09)) + nb
 
 
+def parse_cts_current_time(raw):
+    """Parse Bluetooth SIG Current Time (0x2A2B, >=7 bytes) -> (yr, mo, dy, wday, hr, mn, sc) or None.
+
+    Returns local wall-clock time directly as provided by the phone's CTS server.
+    """
+    if not raw or len(raw) < 7:
+        return None
+    yr, mo, dy, hr, mn, sc = struct.unpack("<HBBBBB", raw[:7])
+    dow = raw[7] if len(raw) >= 8 else 0
+    # Bluetooth SIG: 1=Mon..7=Sun, 0=unknown -> Python/MicroPython: 0=Mon..6=Sun
+    wday = (dow - 1) if 1 <= dow <= 7 else 0
+    if not (2024 <= yr <= 2099 and 1 <= mo <= 12 and 1 <= dy <= 31 and 0 <= hr <= 23 and 0 <= mn <= 59 and 0 <= sc <= 59):
+        return None
+    return (yr, mo, dy, wday, hr, mn, sc)
+
+
 class RNodeBLEBridge:
     def __init__(self, state, name="RNode TWatch",
-                 on_ble_tx=None, on_radio_config=None, on_time_sync=None):
+                 on_ble_tx=None, on_radio_config=None, on_time_sync=None,
+                 on_local_time_sync=None):
         self.state = state
         self.name = name
         self.on_ble_tx = on_ble_tx
         self.on_radio_config = on_radio_config
         self.on_time_sync = on_time_sync
+        self.on_local_time_sync = on_local_time_sync
 
         self._ble = bluetooth.BLE()
         self._conn = None
         self._mtu = 23
         self._tx_handle = None
         self._rx_handle = None
+
+        # BLE Current Time Service (0x1805 / 0x2A2B) client discovery state
+        self._cts_step = 0       # 0=idle, 1=discover_svc, 2=discover_char, 3=read, 4=pair
+        self._cts_ready_ms = 0
+        self._cts_svc = None     # (start_handle, end_handle)
+        self._cts_val_handle = None
+        self._cts_raw = None
+        self._cts_retry_on_enc = False
+        self._cts_paired_tried = False
+
+        # Persistent NimBLE bonding secrets: list of (sec_type:int, key:bytes, val:bytes)
+        self._bonds = []
+        self._bonds_dirty = False
+        self._load_bonds()
 
         # Pending radio config staged by KISS commands before CMD_RADIO_STATE=ON
         self._pending_cfg = {}
@@ -139,6 +189,8 @@ class RNodeBLEBridge:
         self._low_power = False
         self._enabled = False
         self._adv_interval_us = 100_000
+        self._conn_params_low = None
+        self._conn_pm_ready_ms = 0
         self._evt_flag = asyncio.ThreadSafeFlag() if hasattr(asyncio, "ThreadSafeFlag") else None
         self._wake_cb = None
 
@@ -150,6 +202,32 @@ class RNodeBLEBridge:
         if self._evt_flag is not None:
             self._evt_flag.set()
 
+    def _load_bonds(self):
+        self._bonds = []
+        try:
+            with open(_BONDS_PATH, "r") as f:
+                items = json.load(f)
+            for it in items:
+                self._bonds.append((
+                    int(it[0]),
+                    binascii.unhexlify(it[1]),
+                    binascii.unhexlify(it[2]),
+                ))
+        except Exception:
+            pass
+
+    def _save_bonds(self):
+        self._bonds_dirty = False
+        try:
+            items = [
+                [t, binascii.hexlify(k).decode("ascii"), binascii.hexlify(v).decode("ascii")]
+                for (t, k, v) in self._bonds[-16:]
+            ]
+            with open(_BONDS_PATH, "w") as f:
+                json.dump(items, f)
+        except Exception:
+            pass
+
     def start(self):
         self._ble.active(True)
         try:
@@ -160,8 +238,8 @@ class RNodeBLEBridge:
             except Exception:
                 pass
         try:
-            # Enable bonding + MITM display-only for apps that require BLE pairing
-            self._ble.config(bond=True, le_secure=True, mitm=False, io=0)
+            # Enable Just-Works LE Secure bonding (io=3 NoInputNoOutput) so iOS pairs with 1 tap & unlocks CTS
+            self._ble.config(bond=True, le_secure=True, mitm=False, io=3)
         except Exception:
             pass
 
@@ -222,20 +300,53 @@ class RNodeBLEBridge:
         print("BLE ADVERTISING:", self.name, "int=%dms" % (self._adv_interval_us // 1000))
 
     def set_low_power(self, enabled):
-        """Slow BLE advertising to 1000 ms while asleep (100 ms when awake) if disconnected."""
-        self._low_power = bool(enabled)
-        new_int = 1_000_000 if self._low_power else 100_000
+        """Slow BLE advertising (1500 ms) & connection interval (60-100 ms, latency 4) while asleep."""
+        lp = bool(enabled)
+        changed = (lp != self._low_power)
+        self._low_power = lp
+        new_int = 1_500_000 if self._low_power else 100_000
         if new_int != self._adv_interval_us:
             self._adv_interval_us = new_int
             if self._enabled and self._conn is None:
                 self._adv_pending = True
                 self._signal()
+        if changed and self._enabled and self._conn is not None:
+            self._signal()
+
+    def _apply_conn_params(self, low_power):
+        if self._conn is None:
+            return
+        try:
+            import esp32
+            upd = getattr(esp32, "ble_update_conn_params", None)
+            if upd is not None:
+                if low_power:
+                    # iOS Accessory Design Guidelines compliant low-power params:
+                    # 60..100 ms interval, slave latency 4 (~400-500 ms idle radio wake), 4000 ms timeout
+                    rc = upd(self._conn, 60, 100, 4, 4000)
+                else:
+                    # Responsive active params when screen is ON
+                    rc = upd(self._conn, 30, 45, 0, 4000)
+                if rc == 0:
+                    self._conn_params_low = low_power
+                    print("BLE conn params -> %s" % ("LP 60-100ms lat=4" if low_power else "FAST 30-45ms"))
+        except Exception:
+            pass
 
     def _irq(self, event, data):
         if event == _IRQ_CENTRAL_CONNECT:
             conn_handle, addr_type, addr = data
             self._conn = conn_handle
             self._mtu = 23
+            self._cts_svc = None
+            self._cts_val_handle = None
+            self._cts_raw = None
+            self._cts_retry_on_enc = False
+            self._cts_paired_tried = False
+            self._cts_step = 1 if self.on_local_time_sync is not None else 0
+            self._cts_ready_ms = time.ticks_add(time.ticks_ms(), 1200)
+            self._conn_params_low = None
+            self._conn_pm_ready_ms = time.ticks_add(time.ticks_ms(), 3500)
             self.state.ble_connected = True
             self.state.pairing_pin = None
             self.state.dirty = True
@@ -245,6 +356,12 @@ class RNodeBLEBridge:
             conn_handle, _, _ = data
             print("BLE DISCONNECT handle=%d" % conn_handle)
             self._conn = None
+            self._conn_params_low = None
+            self._cts_step = 0
+            self._cts_svc = None
+            self._cts_val_handle = None
+            self._cts_raw = None
+            self._cts_retry_on_enc = False
             self.radio_state = RADIO_STATE_OFF
             self.state.ble_connected = False
             self.state.ble_radio_on = False
@@ -260,6 +377,77 @@ class RNodeBLEBridge:
                 if chunk:
                     self._rx_chunks.append(bytes(chunk))
                     self._signal()
+        elif event == _IRQ_GATTC_SERVICE_RESULT:
+            conn_handle, start_handle, end_handle, uuid = data
+            if conn_handle == self._conn and uuid == _CTS_SVC_UUID:
+                self._cts_svc = (start_handle, end_handle)
+        elif event == _IRQ_GATTC_SERVICE_DONE:
+            conn_handle, status = data
+            if conn_handle == self._conn and self._cts_svc is not None:
+                self._cts_step = 2
+                self._signal()
+        elif event == _IRQ_GATTC_CHARACTERISTIC_RESULT:
+            conn_handle, def_handle, value_handle, properties, uuid = data
+            if conn_handle == self._conn and uuid == _CTS_TIME_UUID:
+                self._cts_val_handle = value_handle
+        elif event == _IRQ_GATTC_CHARACTERISTIC_DONE:
+            conn_handle, status = data
+            if conn_handle == self._conn and self._cts_val_handle is not None:
+                self._cts_step = 3
+                self._signal()
+        elif event == _IRQ_GATTC_READ_RESULT:
+            conn_handle, value_handle, char_data = data
+            if conn_handle == self._conn and value_handle == self._cts_val_handle:
+                self._cts_raw = bytes(char_data)
+                self._signal()
+        elif event == _IRQ_GATTC_READ_DONE:
+            conn_handle, value_handle, status = data
+            if conn_handle == self._conn and value_handle == self._cts_val_handle and status != 0:
+                print("BLE CTS read status=%d (requesting pair/encrypt)" % status)
+                self._cts_retry_on_enc = True
+                if not self._cts_paired_tried:
+                    self._cts_paired_tried = True
+                    self._cts_step = 4  # Initiate gap_pair() from main loop so iOS unlocks CTS
+                    self._signal()
+        elif event == _IRQ_ENCRYPTION_UPDATE:
+            conn_handle, encrypted, authenticated, bonded, key_size = data
+            print("BLE ENC conn=%d enc=%s bond=%s" % (conn_handle, encrypted, bonded))
+            if conn_handle == self._conn and encrypted:
+                if self._cts_retry_on_enc and self._cts_val_handle is not None:
+                    self._cts_retry_on_enc = False
+                    self._cts_step = 3
+                    self._signal()
+                elif self._cts_svc is None and self.on_local_time_sync is not None:
+                    self._cts_step = 1
+                    self._cts_ready_ms = time.ticks_ms()
+                    self._signal()
+        elif event == _IRQ_GET_SECRET:
+            sec_type, index, key = data
+            key_b = bytes(key) if key else b""
+            if key_b:
+                for t, k, v in self._bonds:
+                    if t == sec_type and k == key_b:
+                        return v
+                return None
+            idx = 0
+            for t, k, v in self._bonds:
+                if t == sec_type:
+                    if idx == index:
+                        return v
+                    idx += 1
+            return None
+        elif event == _IRQ_SET_SECRET:
+            sec_type, key, value = data
+            key_b = bytes(key)
+            for i, (t, k, _) in enumerate(self._bonds):
+                if t == sec_type and k == key_b:
+                    self._bonds.pop(i)
+                    break
+            if value is not None:
+                self._bonds.append((sec_type, key_b, bytes(value)))
+            self._bonds_dirty = True
+            self._signal()
+            return True
         elif event == _IRQ_MTU_EXCHANGED:
             _, mtu = data
             if mtu and mtu > 23:
@@ -440,6 +628,36 @@ class RNodeBLEBridge:
                 chunk = self._rx_chunks.pop(0)
                 self._feed_kiss(chunk)
 
+            # Persist updated NimBLE bond secrets safely outside IRQ context
+            if self._bonds_dirty:
+                self._save_bonds()
+
+            # Process BLE Current Time Service (0x1805 / 0x2A2B) auto-sync from phone
+            if self._cts_raw is not None:
+                raw_cts = self._cts_raw
+                self._cts_raw = None
+                dt = parse_cts_current_time(raw_cts)
+                if dt is not None and self.on_local_time_sync is not None:
+                    self.on_local_time_sync(*dt)
+            elif self._conn is not None and self._cts_step:
+                step = self._cts_step
+                if step == 1 and time.ticks_diff(self._cts_ready_ms, time.ticks_ms()) > 0:
+                    step = 0  # Non-blocking delay so RNode CMD_DETECT handshake stays instant
+                if step:
+                    self._cts_step = 0
+                    try:
+                        if step == 1:
+                            self._ble.gattc_discover_services(self._conn, _CTS_SVC_UUID)
+                        elif step == 2 and self._cts_svc is not None:
+                            s_h, e_h = self._cts_svc
+                            self._ble.gattc_discover_characteristics(self._conn, s_h, e_h, _CTS_TIME_UUID)
+                        elif step == 3 and self._cts_val_handle is not None:
+                            self._ble.gattc_read(self._conn, self._cts_val_handle)
+                        elif step == 4 and hasattr(self._ble, "gap_pair"):
+                            self._ble.gap_pair(self._conn)
+                    except Exception as e:
+                        print("BLE CTS step %d err:" % step, e)
+
             if self._conn is not None and self._tx_frames:
                 frame = self._tx_frames.pop(0)
                 max_chunk = max(20, min(self._mtu - 3, 240))
@@ -459,11 +677,34 @@ class RNodeBLEBridge:
                         await asyncio.sleep_ms(8)
                 continue
 
-            if self._adv_pending or self._rx_chunks or (self._conn is not None and self._tx_frames):
+            # Negotiate low-power BLE connection interval after handshake & CTS settle
+            if (
+                self._conn is not None
+                and self._conn_params_low != self._low_power
+                and time.ticks_diff(time.ticks_ms(), self._conn_pm_ready_ms) >= 0
+            ):
+                self._apply_conn_params(self._low_power)
+
+            if (
+                self._adv_pending
+                or self._rx_chunks
+                or self._cts_raw is not None
+                or self._cts_step > 1
+                or (self._conn is not None and self._tx_frames)
+            ):
                 await asyncio.sleep_ms(0)
             elif self._evt_flag is not None and _wait_for_ms is not None:
                 try:
-                    await _wait_for_ms(self._evt_flag.wait(), 10_000 if self._low_power else 2_000)
+                    pm_wait = (
+                        self._conn is not None
+                        and self._conn_params_low != self._low_power
+                        and time.ticks_diff(self._conn_pm_ready_ms, time.ticks_ms()) > 0
+                    )
+                    wait_ms = (
+                        300 if (self._conn is not None and self._cts_step == 1)
+                        else (1_000 if pm_wait else (10_000 if self._low_power else 2_000))
+                    )
+                    await _wait_for_ms(self._evt_flag.wait(), wait_ms)
                 except asyncio.TimeoutError:
                     pass
             else:

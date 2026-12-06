@@ -8,11 +8,13 @@ _REG_IN0  = const(0x00)
 _REG_OUT0 = const(0x02)
 _REG_CFG0 = const(0x06)
 
-# T-Watch Ultra expander pin assignments
-PIN_DRV_EN    = const(6)   # Haptic driver DRV2605 enable
-PIN_DISP_EN   = const(7)   # Display power supply enable
-PIN_TOUCH_RST = const(10)  # CST9217 touch reset
-PIN_SD_DETECT = const(12)  # SD card insert detect (input)
+# T-Watch Ultra expander pin assignments (verified against schematic & pins_arduino.h)
+# Port 0 = bits 0..7 (P00..P07), Port 1 = bits 8..15 (P10..P17)
+PIN_DRV_EN     = const(6)   # P06: Haptic driver DRV2605 enable (M_EN)
+PIN_DISP_EN    = const(7)   # P07: AMOLED display VCI/boost power enable (VCI_EN)
+PIN_TOUCH_RST  = const(8)   # P10: CST9217 touch reset (TP_RST)
+PIN_SD_DETECT  = const(10)  # P12: SD card insert detect (SD_DET, input)
+PIN_LORA_RF_SW = const(11)  # P13: SKY13453 LoRa RF switch (LORA_SEL: 1=built-in ant)
 
 
 class XL9555:

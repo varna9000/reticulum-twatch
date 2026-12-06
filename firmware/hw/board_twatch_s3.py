@@ -183,10 +183,13 @@ class TWatchS3:
         self.rtc.datetime((yr, mo, dy, wd, hr, mn, sc))
         RTC().datetime((yr, mo, dy, wd, hr, mn, sc, 0))
 
-    def enter_sleep_hw(self, wrist_wake=False, gnss_active=False):
-        """Gate off display backlight, haptics, ADCs, and unused IMU while asleep."""
+    def enter_sleep_hw(self, wrist_wake=False, gnss_active=False, usb_power=False):
+        """Gate off display backlight, haptics, touch monitor, ADCs, and unused IMU while asleep."""
         if self.touch is not None:
-            self.touch.reset_state()
+            if hasattr(self.touch, "sleep"):
+                self.touch.sleep()
+            else:
+                self.touch.reset_state()
 
         if self._drv_enabled and self.drv is not None:
             try:
@@ -206,12 +209,14 @@ class TWatchS3:
             try:
                 self.pmu.set_ldo("ALDO2", 3300, False)  # Backlight rail OFF
                 self.pmu.set_ldo("BLDO2", 3300, False)  # DRV2605 EN OFF
-                self.pmu.set_sleep_adcs(True)           # VBAT-only ADC (0x01)
+                self.pmu.set_sleep_adcs(not usb_power)  # 0x00 on battery; keep NTC TS ADC on USB
+                self.pmu.clear_irqs()
+                self._pmu_irq_pending = False
             except OSError:
                 pass
 
     def exit_sleep_hw(self):
-        """Restore backlight LDO, active ADCs, and suspend IMU while screen is awake."""
+        """Restore backlight LDO, active ADCs, touch, and suspend IMU while screen is awake."""
         if self.pmu is not None:
             try:
                 self.pmu.set_sleep_adcs(False)
@@ -223,7 +228,10 @@ class TWatchS3:
             self.imu.suspend()
 
         if self.touch is not None:
-            self.touch.reset_state()
+            if hasattr(self.touch, "wake"):
+                self.touch.wake()
+            else:
+                self.touch.reset_state()
 
     def configure_lightsleep_wake(self, lora_dio1_pin=None, wrist_wake=False):
         """Configure ESP32-S3 RTC GPIO wakeups for hardware machine.lightsleep().
@@ -253,6 +261,15 @@ class TWatchS3:
             pass
 
         return ok
+
+    def get_pm_wake_pins(self, lora_dio1_pin=None, wrist_wake=False):
+        """Return [(Pin, active_level), ...] for ESP-IDF tickless light-sleep GPIO wakeup."""
+        pins = []
+        if self._pmu_irq_pin is not None:
+            pins.append((self._pmu_irq_pin, 0))
+        if lora_dio1_pin is not None:
+            pins.append((lora_dio1_pin, 1))
+        return pins
 
     def buzz(self, effect=FX_STRONG_CLICK):
         if self.drv is not None:

@@ -223,6 +223,12 @@ async def sync_clock_once(board, state, tz_offset_hours=0, timeout_s=90):
         except Exception:
             pass
         board.pmu.set_ldo("BLDO1", 3300, False)
+        # Release GNSS pins to high-Z so ESP32 never back-feeds unpowered MIA-M10Q
+        for p in (GNSS_RX_PIN, 13):
+            try:
+                Pin(p, Pin.IN)
+            except Exception:
+                pass
         state.gnss_active = False
         state.dirty = True
         print("GNSS: powered off BLDO1 (synced=%s, sats=%d)" % (synced, state.gnss_sats))

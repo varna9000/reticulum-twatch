@@ -4,7 +4,14 @@ import time
 from machine import I2C, Pin, RTC
 
 from .axp2101 import AXP2101
-from .xl9555 import XL9555, PIN_DRV_EN, PIN_DISP_EN, PIN_TOUCH_RST, PIN_SD_DETECT
+from .xl9555 import (
+    XL9555,
+    PIN_DRV_EN,
+    PIN_DISP_EN,
+    PIN_TOUCH_RST,
+    PIN_SD_DETECT,
+    PIN_LORA_RF_SW,
+)
 from .pcf85063a import PCF85063A
 from .drv2605 import DRV2605, FX_STRONG_CLICK, FX_ALERT_BUZZ, FX_SHARP_CLICK
 from .co5300 import CO5300
@@ -12,12 +19,15 @@ from .cst9217 import CST9217
 from .speaker import Speaker
 from .bhi260 import BHI260AP
 
-# Board GPIO pinout (verified against LilyGoLib lilygo-t-watch-ultra.md)
+# Board GPIO pinout (verified against LilyGoLib lilygo-t-watch-ultra.md & schematic)
 PIN_I2C_SDA = 3
 PIN_I2C_SCL = 2
 PIN_BOOT_BTN = 0
 PIN_PMU_IRQ = 7
 PIN_TOUCH_INT = 12
+PIN_MIC_SCK = 17
+PIN_MIC_DAT = 18
+PIN_GNSS_PPS = 13
 
 # Shared SPI1 bus (LoRa SX1262 + SD + NFC)
 LORA_SPI_BUS = 1
@@ -106,25 +116,44 @@ class TWatchUltra:
         if self.imu is not None and hasattr(self.imu, "set_wake_callback"):
             self.imu.set_wake_callback(cb)
 
+    def _isolate_unpowered_pins(self):
+        """Keep GPIOs to unpowered peripherals high-Z / low so nothing back-feeds rails.
+
+        - NFC_CS (GPIO4): DLDO1 (ST25R3916) is OFF; driving HIGH back-feeds ESD diodes!
+        - SD_CS (GPIO21): ALDO1 (SD_VDD) is OFF; driving HIGH leaks 330 uA via R5 10K!
+        - MIC_SCK (GPIO17): T3902 mic is on always-on VDD3V3; CLK=0 forces 20 uA sleep!
+        - GNSS_PPS (GPIO13): BLDO1 is OFF; keep high-Z.
+        """
+        for p in (NFC_CS, SD_CS, PIN_MIC_DAT, PIN_GNSS_PPS):
+            try:
+                Pin(p, Pin.IN)
+            except Exception:
+                pass
+        try:
+            Pin(PIN_MIC_SCK, Pin.OUT, value=0)
+        except Exception:
+            pass
+
     def init(self, init_display=True, init_touch=True):
-        # 1. Deselect all devices on shared SPI1 bus before powering rails
-        for cs_pin in (LORA_CS, SD_CS, NFC_CS):
-            Pin(cs_pin, Pin.OUT, value=1)
+        # 1. Deselect powered LoRa CS, and leave unpowered SD/NFC CS high-Z (no rail back-feed!)
+        Pin(LORA_CS, Pin.OUT, value=1)
+        self._isolate_unpowered_pins()
 
         # 2. I2C bus
         self.i2c = I2C(0, scl=Pin(PIN_I2C_SCL), sda=Pin(PIN_I2C_SDA), freq=400_000)
 
-        # 3. AXP2101 PMU: safe 400 mA charge limit, enable Display + LoRa rails only
+        # 3. AXP2101 PMU: safe 400 mA charge limit, disable unused DCDC2..5, Display + LoRa only
         self.pmu = AXP2101(self.i2c)
         self.pmu.init_watch()
         time.sleep_ms(30)
 
-        # 4. XL9555 IO Expander: enable display power, haptic enable, reset touch
+        # 4. XL9555 IO Expander: enable display VCI, select built-in LoRa ant, reset touch
         self.io = XL9555(self.i2c)
         self.io.set_output(PIN_DISP_EN, 1)
         self.io.set_output(PIN_DRV_EN, 1)
         self.io.set_output(PIN_TOUCH_RST, 0)
         self.io.set_input(PIN_SD_DETECT)
+        self.io.set_output(PIN_LORA_RF_SW, 1)  # 1 = built-in LoRa antenna (SKY13453)
         time.sleep_ms(15)
         self.io.write(PIN_TOUCH_RST, 1)
         time.sleep_ms(60)
@@ -189,13 +218,17 @@ class TWatchUltra:
         self.rtc.datetime((yr, mo, dy, wd, hr, mn, sc))
         RTC().datetime((yr, mo, dy, wd, hr, mn, sc, 0))
 
-    def enter_sleep_hw(self, wrist_wake=False, gnss_active=False):
+    def enter_sleep_hw(self, wrist_wake=False, gnss_active=False, usb_power=False):
         """Put all non-essential T-Watch Ultra peripherals into deep sleep / powered off."""
-        # 1. Reset CST9217 touch state & hold in hardware reset (keep ALDO2 ON to avoid I2C/back-feed)
+        # 1. Put CST9217 touch into true I2C deep sleep (~3.4 uA per LilyGoLib);
+        #    keep ALDO2 ON (avoids +600 uA back-feed) and leave TP_RST HIGH (no pull-up drain).
         if self.touch is not None:
-            self.touch.reset_state()
+            if hasattr(self.touch, "sleep"):
+                self.touch.sleep()
+            else:
+                self.touch.reset_state()
 
-        # 2. Gate off DRV2605 haptic driver (standby + EN=0 -> 0 uA)
+        # 2. Gate off DRV2605 haptic driver (standby + EN=0 -> 0 uA) & cut AMOLED VCI boost!
         if self._drv_enabled and self.drv is not None:
             try:
                 self.drv.standby()
@@ -203,13 +236,13 @@ class TWatchUltra:
                 pass
         if self.io is not None:
             try:
-                self.io.write(PIN_TOUCH_RST, 0)
                 self.io.write(PIN_DRV_EN, 0)
+                self.io.write(PIN_DISP_EN, 0)  # Cut AMOLED VCI/ELVDD/ELVSS boost (LilyGo sleepDisplay)
             except OSError:
                 pass
         self._drv_enabled = False
 
-        # 3. Resume batched BHI260AP only if wrist-raise wake is enabled
+        # 3. Resume BHI260AP hardware wrist-tilt only if wrist-raise wake is enabled
         keep_imu = False
         if wrist_wake and self.imu is not None and self.imu.ready:
             self.imu.resume()
@@ -219,16 +252,22 @@ class TWatchUltra:
             # ALDO4 is about to be cut; mark firmware unloaded so ready stays accurate
             self.imu.disable()
 
-        # 4. Minimize AXP2101 ADCs (VBAT only) & guarantee all unused LDOs are OFF
+        # 4. Keep unpowered peripheral GPIOs isolated (NFC_CS, SD_CS high-Z; MIC_SCK low)
+        self._isolate_unpowered_pins()
+
+        # 5. On battery: disable all AXP2101 ADCs (0x00). On USB: keep TS/VBAT/VBUS ADCs (0x07)
+        #    for NTC thermal safety while charging. Always cut unused rails & clear IRQs.
         if self.pmu is not None:
             try:
-                self.pmu.set_sleep_adcs(True)
+                self.pmu.set_sleep_adcs(not usb_power)
                 self.pmu.ensure_ultra_sleep_rails(keep_imu=keep_imu, keep_gnss=gnss_active)
+                self.pmu.clear_irqs()
+                self._pmu_irq_pending = False
             except OSError:
                 pass
 
     def exit_sleep_hw(self):
-        """Restore active ADCs, release CST9217 touch reset, and suspend IMU while screen is awake."""
+        """Restore active ADCs, AMOLED VCI boost, CST9217 touch reset pulse, and suspend IMU."""
         if self.pmu is not None:
             try:
                 self.pmu.set_sleep_adcs(False)
@@ -239,14 +278,24 @@ class TWatchUltra:
         if self.imu is not None and self.imu.ready:
             self.imu.suspend()
 
-        # Release CST9217 from reset (boot time overlaps CO5300.wake delay)
+        # Restore AMOLED VCI boost & wake CST9217 from I2C deep sleep via TP_RST (bit 8) pulse
         if self.io is not None:
             try:
+                self.io.write(PIN_DISP_EN, 1)
+                self.io.write(PIN_TOUCH_RST, 0)
+                time.sleep_ms(15)
                 self.io.write(PIN_TOUCH_RST, 1)
             except OSError:
                 pass
         if self.touch is not None:
             self.touch.reset_state()
+
+        # Re-arm BOOT edge IRQ (esp32.wake_on_gpio switches GPIO0 to LOW_LEVEL during lightsleep)
+        if self.boot_btn is not None and self._boot_irq_ok:
+            try:
+                self.boot_btn.irq(trigger=Pin.IRQ_FALLING | Pin.IRQ_RISING, handler=self._on_boot_irq)
+            except Exception:
+                pass
 
     def configure_lightsleep_wake(self, lora_dio1_pin=None, wrist_wake=False):
         """Configure ESP32-S3 RTC GPIO wakeup sources for hardware machine.lightsleep().
@@ -289,6 +338,19 @@ class TWatchUltra:
             pass
 
         return ok
+
+    def get_pm_wake_pins(self, lora_dio1_pin=None, wrist_wake=False):
+        """Return [(Pin, active_level), ...] for ESP-IDF tickless light-sleep GPIO wakeup."""
+        pins = []
+        if self._pmu_irq_pin is not None:
+            pins.append((self._pmu_irq_pin, 0))
+        if self.boot_btn is not None:
+            pins.append((self.boot_btn, 0))
+        if lora_dio1_pin is not None:
+            pins.append((lora_dio1_pin, 1))
+        if wrist_wake and self.imu is not None and self.imu.ready and self.imu.irq is not None:
+            pins.append((self.imu.irq, 1))
+        return pins
 
     def buzz(self, effect=FX_STRONG_CLICK):
         if self.drv is not None:

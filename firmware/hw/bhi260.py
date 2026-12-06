@@ -1,11 +1,9 @@
-"""Bosch BHI260AP AI Smart Sensor driver (I2C 0x28, INT=GPIO8, ALDO4) for precise wrist-raise wake.
+"""Bosch BHI260AP AI Smart Sensor driver (I2C 0x28, INT=GPIO8, ALDO4=1.8V) for wrist-raise wake.
 
-Uses a low-pass filtered 3-stage smartwatch wrist-raise state machine on ACC_CORRECTED (25 Hz):
-  1. ARMED: watch rests tilted away/down (az < 1600) for >= 3 polls (~240 ms)
-  2. VIEWING: within 1.4 s of leaving ARMED, watch rotates to steady ~1g face-up viewing pose
-              (az > 3100, |ax| < 2000, |ay| < 2300, steady magnitude 0.85g..1.18g)
-  3. HOLD: holds steady viewing pose for 2 consecutive polls (~160 ms) -> WAKE!
-Rejects walking, arm swings, shakes, and desk/typing hand motion.
+Uses the BHI260AP's built-in hardware WRIST_TILT_GESTURE virtual sensor (SID 67)
+on the Wakeup FIFO (0x01) running natively on the sensor's Fuser2 DSP (~150 uA).
+Zero I2C polling and zero ESP32-S3 wakeups while stationary or walking; asserts
+HIRQ (GPIO8) HIGH only on an intentional wrist raise to wake ESP32 from lightsleep.
 """
 
 import os
@@ -16,6 +14,7 @@ from micropython import const
 
 BHI260_ADDR = const(0x28)
 BHI260_INT_PIN = const(8)
+BHI260_VDD_MV = const(1800)  # ALDO4 = VDD1V8 (1.8V) per T-Watch Ultra schematic & LilyGoLib
 FW_PATH = "/bhi260.fw"
 
 _REG_CHAN_CMD     = const(0x00)
@@ -32,12 +31,15 @@ _BST_HOST_READY  = const(0x10)
 _BST_FW_VERIFIED = const(0x20)
 _BST_FW_ERROR    = const(0x40)
 
-_SID_ACC_CORRECTED = const(1)  # 3-axis int16 (x,y,z), 4096 LSB/g -> 6 payload bytes
+_SID_WRIST_TILT_GESTURE = const(67)  # BHY2_SENSOR_ID_WRIST_TILT_GESTURE (0-byte wakeup event)
 
 _EVT_LEN = {
     0: 0,     # Padding
     1: 6,     # ACC_CORRECTED (x,y,z int16)
     4: 6,     # ACC_PASS
+    48: 0,    # TILT_DETECTOR (wakeup)
+    57: 0,    # WAKE_GESTURE (wakeup)
+    67: 0,    # WRIST_TILT_GESTURE (wakeup)
     245: 1,   # Small delta timestamp (NW)
     246: 2,   # Large delta timestamp (NW)
     247: 5,   # Full timestamp (NW)
@@ -65,16 +67,7 @@ class BHI260AP:
             pass
         self._buf1 = bytearray(1)
         self._fifo = bytearray(194)
-
-        # Low-pass filtered accel + 3-stage wrist-raise state
-        self._fx = 0.0
-        self._fy = 0.0
-        self._fz = 4096.0
-        self._down_cnt = 0
-        self._armed_until_ms = 0
-        self._hold_cnt = 0
         self._last_wake_ms = 0
-        self.last_acc = (0, 0, 0)
 
     def _on_irq(self, pin):
         self._irq_pending = True
@@ -104,14 +97,20 @@ class BHI260AP:
         pkt = hdr + payload + (b"\x00" * pad)
         self.i2c.writeto_mem(self.addr, _REG_CHAN_CMD, pkt)
 
-    def _config_sensor(self, sid, rate_hz=25.0, latency=0):
+    def _config_sensor(self, sid, rate_hz=1.0, latency=0):
         payload = struct.pack("<Bf", sid, float(rate_hz)) + bytes((
             latency & 0xFF, (latency >> 8) & 0xFF, (latency >> 16) & 0xFF
         ))
         self._cmd(_CMD_CONFIG_SENSOR, payload)
 
+    def _drain_fifo(self, reg):
+        for _ in range(4):
+            rem, data = self._read_fifo(reg)
+            if rem == 0 or rem <= len(data):
+                break
+
     def enable(self, fw_path=FW_PATH):
-        """Power ALDO4 ON, upload Bosch RAM firmware, enable 25 Hz corrected accelerometer."""
+        """Power ALDO4 ON at 1.8V, upload Bosch RAM firmware, arm hardware wrist-tilt wake."""
         self.ready = False
         try:
             st = os.stat(fw_path)
@@ -120,7 +119,7 @@ class BHI260AP:
             print("BHI260: firmware not found at", fw_path)
             return False
 
-        self.pmu.set_ldo("ALDO4", 3300, True)
+        self.pmu.set_ldo("ALDO4", BHI260_VDD_MV, True)
         time.sleep_ms(30)
 
         try:
@@ -166,16 +165,16 @@ class BHI260AP:
                     break
                 time.sleep_ms(10)
 
-            time.sleep_ms(60)
-            self._read_fifo(_REG_CHAN_FIFO_W)
-            self._read_fifo(_REG_CHAN_FIFO_NW)
+            time.sleep_ms(80)
+            self._drain_fifo(_REG_CHAN_FIFO_W)
+            self._drain_fifo(_REG_CHAN_FIFO_NW)
 
-            # 12.5 Hz ACC_CORRECTED with 200 ms FIFO batching balances low power & responsive wake
-            self._config_sensor(_SID_ACC_CORRECTED, 12.5, 200)
+            # Hardware WRIST_TILT_GESTURE (SID 67): zero ESP32 wakeups until wrist raised
+            self._config_sensor(_SID_WRIST_TILT_GESTURE, 1.0, 0)
             self._suspended = False
             self.reset_wake_state()
             self.ready = True
-            print("BHI260: wrist-raise active (FW %d B)" % fw_len)
+            print("BHI260: HW wrist-tilt active @ 1.8V (FW %d B)" % fw_len)
             return True
         except Exception as e:
             print("BHI260 init error:", e)
@@ -183,21 +182,23 @@ class BHI260AP:
             return False
 
     def suspend(self):
-        """Suspend accelerometer (0 Hz) while screen is awake; keeps RAM firmware loaded (~20 uA)."""
+        """Suspend wrist-tilt sensor (0 Hz) while screen is awake; keeps RAM firmware loaded (~20 uA)."""
         if self.ready and not self._suspended:
             try:
-                self._config_sensor(_SID_ACC_CORRECTED, 0.0, 0)
-                self._read_fifo(_REG_CHAN_FIFO_NW)
+                self._config_sensor(_SID_WRIST_TILT_GESTURE, 0.0, 0)
+                self._drain_fifo(_REG_CHAN_FIFO_W)
+                self._drain_fifo(_REG_CHAN_FIFO_NW)
                 self._irq_pending = False
                 self._suspended = True
             except OSError:
                 pass
 
     def resume(self):
-        """Resume 12.5 Hz batched accelerometer (200 ms latency) when entering sleep."""
+        """Resume hardware wrist-tilt gesture wakeup (SID 67) when entering sleep."""
         if self.ready and self._suspended:
             try:
-                self._config_sensor(_SID_ACC_CORRECTED, 12.5, 200)
+                self._drain_fifo(_REG_CHAN_FIFO_W)
+                self._config_sensor(_SID_WRIST_TILT_GESTURE, 1.0, 0)
                 self._suspended = False
                 self._irq_pending = False
                 self.reset_wake_state()
@@ -209,15 +210,12 @@ class BHI260AP:
         self._suspended = False
         self._irq_pending = False
         try:
-            self.pmu.set_ldo("ALDO4", 3300, False)
+            self.pmu.set_ldo("ALDO4", BHI260_VDD_MV, False)
         except Exception:
             pass
 
     def reset_wake_state(self):
-        """Reset gesture state cleanly whenever the screen sleeps."""
-        self._down_cnt = 0
-        self._armed_until_ms = 0
-        self._hold_cnt = 0
+        """Reset debounce timer cleanly whenever the screen sleeps."""
         self._last_wake_ms = time.ticks_ms()
 
     def _read_fifo(self, reg):
@@ -231,10 +229,18 @@ class BHI260AP:
         n = min(rem, len(self._fifo) - 2)
         return (rem, memoryview(self._fifo)[2:2 + n])
 
-    def _read_latest_acc(self):
-        acc = None
-        for _ in range(3):
-            rem, data = self._read_fifo(_REG_CHAN_FIFO_NW)
+    def poll_wrist_wake(self):
+        """Return True if BHI260AP hardware WRIST_TILT_GESTURE fired on Wakeup FIFO."""
+        if not self.ready or self._suspended:
+            return False
+        # Gate I2C FIFO reads on BHI260 HIRQ pin (GPIO8) to keep I2C bus silent when idle
+        if not self._irq_pending and self.irq.value() == 0:
+            return False
+        self._irq_pending = False
+
+        detected = False
+        for _ in range(4):
+            rem, data = self._read_fifo(_REG_CHAN_FIFO_W)
             n = len(data)
             if n == 0:
                 break
@@ -242,65 +248,23 @@ class BHI260AP:
             while i < n:
                 eid = data[i]
                 i += 1
+                if eid == _SID_WRIST_TILT_GESTURE:
+                    detected = True
+                    continue
                 plen = _EVT_LEN.get(eid, None)
                 if plen is None or i + plen > n:
                     break
-                if eid == _SID_ACC_CORRECTED and plen == 6:
-                    acc = struct.unpack_from("<hhh", data, i)
                 i += plen
             if rem <= n:
                 break
-        return acc
 
-    def poll_wrist_wake(self):
-        """Return True on a natural smartwatch raise-to-look gesture without filter lag."""
-        if not self.ready or self._suspended:
-            return False
-        # Gate I2C FIFO reads on BHI260 INT pin (GPIO8) to keep I2C bus silent when idle
-        if not self._irq_pending and self.irq.value() == 0:
-            return False
-        self._irq_pending = False
-        acc = self._read_latest_acc()
-        if acc is None:
-            return False
+        # If a meta/non-wakeup event kept HIRQ high, drain FIFO_NW so GPIO8 releases for EXT1 sleep
+        if self.irq.value() == 1:
+            self._drain_fifo(_REG_CHAN_FIFO_NW)
 
-        self.last_acc = acc
-        ax, ay, az = acc
-        # Light 2-sample smoothing (fast response, still rejects single-sample spikes)
-        self._fx = 0.3 * self._fx + 0.7 * ax
-        self._fy = 0.3 * self._fy + 0.7 * ay
-        self._fz = 0.3 * self._fz + 0.7 * az
-
-        fz = self._fz
-        now = time.ticks_ms()
-
-        # Stage 1: Watch resting down or turned away (> ~65 deg from face-up)
-        if fz < 1700:
-            self._down_cnt += 1
-            self._hold_cnt = 0
-            if self._down_cnt >= 2:
-                self._armed_until_ms = time.ticks_add(now, 2000)
-            return False
-
-        self._down_cnt = 0
-
-        # Stage 2: Within 2.0s of leaving down pose, reaches natural viewing angle (0..57 deg)
-        if self._armed_until_ms and time.ticks_diff(self._armed_until_ms, now) > 0:
-            mag2 = ax * ax + ay * ay + az * az
-            # Steady ~1g (0.79g..1.22g) rejects vigorous swings/shakes
-            steady_1g = 10_500_000 <= mag2 <= 25_000_000
-            if steady_1g and fz > 2200:
-                # Stage 3: Held steady for 2 polls (~160 ms) -> intentional look
-                self._hold_cnt += 1
-                if self._hold_cnt >= 2 and time.ticks_diff(now, self._last_wake_ms) > 1500:
-                    self._armed_until_ms = 0
-                    self._hold_cnt = 0
-                    self._last_wake_ms = now
-                    return True
-            else:
-                self._hold_cnt = 0
-        else:
-            self._armed_until_ms = 0
-            self._hold_cnt = 0
-
+        if detected:
+            now = time.ticks_ms()
+            if time.ticks_diff(now, self._last_wake_ms) > 1500:
+                self._last_wake_ms = now
+                return True
         return False

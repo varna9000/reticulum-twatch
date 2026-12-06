@@ -98,6 +98,12 @@ class Speaker:
             except Exception:
                 pass
             self._i2s = None
+        # Release I2S pins to high-Z so ESP32 never back-feeds unpowered MAX98357A
+        for p in (self._bclk, self._wclk, self._dout):
+            try:
+                Pin(p, Pin.IN)
+            except Exception:
+                pass
 
     def _play_buffers(self, bufs):
         """Power speaker LDO (if any), stream PCM buffers with clean lead-in/drain, power off."""

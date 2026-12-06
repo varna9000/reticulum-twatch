@@ -11,7 +11,7 @@ mp.const = lambda x: x
 sys.modules["micropython"] = mp
 
 bt = types.ModuleType("bluetooth")
-bt.UUID = lambda s: s.encode()
+bt.UUID = lambda s: s.encode() if isinstance(s, str) else s
 bt.FLAG_WRITE = 1
 bt.FLAG_WRITE_NO_RESPONSE = 2
 bt.FLAG_NOTIFY = 4
@@ -40,6 +40,7 @@ from app.state import WatchState
 from radio.rnode_ble import (
     RNodeBLEBridge,
     kiss_frame,
+    parse_cts_current_time,
     FEND, FESC, TFEND, TFESC,
     CMD_DETECT, DETECT_REQ, DETECT_RESP,
     CMD_FW_VERSION, CMD_PLATFORM, CMD_MCU,
@@ -122,6 +123,25 @@ class TestRNodeKISS(unittest.TestCase):
         self.assertEqual(self.synced_times[-1], (1_795_900_010, 180))
         self.bridge._feed_kiss(kiss_frame(CMD_TIME, struct.pack(">Ib", 1_795_900_020, -20)))
         self.assertEqual(self.synced_times[-1], (1_795_900_020, -300))
+
+    def test_ble_cts_current_time_parsing(self):
+        # Bluetooth SIG 0x2A2B: 2026-12-06 18:20:45, Sunday (dow=7 -> Python wday=6)
+        raw = struct.pack("<HBBBBBBBB", 2026, 12, 6, 18, 20, 45, 7, 0, 1)
+        self.assertEqual(parse_cts_current_time(raw), (2026, 12, 6, 6, 18, 20, 45))
+        # Reject short / invalid year payloads
+        self.assertIsNone(parse_cts_current_time(b"\x01\x02"))
+        self.assertIsNone(parse_cts_current_time(struct.pack("<HBBBBBB", 2010, 1, 1, 0, 0, 0, 1)))
+
+        # Verify NimBLE bond secret store/recall & CTS pairing trigger on status=5
+        self.assertTrue(self.bridge._irq(30, (1, b"k1", b"val1")))
+        self.assertEqual(self.bridge._irq(29, (1, 0, b"k1")), b"val1")
+        self.assertEqual(self.bridge._irq(29, (1, 0, b"")), b"val1")
+        self.assertIsNone(self.bridge._irq(29, (1, 1, b"")))
+        self.bridge._cts_val_handle = 42
+        self.bridge._irq(16, (1, 42, 5))  # ATT_ERR_INSUFFICIENT_AUTHEN -> triggers gap_pair step 4
+        self.assertEqual(self.bridge._cts_step, 4)
+        self.bridge._irq(28, (1, True, False, True, 16))  # Encryption update -> retries read step 3
+        self.assertEqual(self.bridge._cts_step, 3)
 
 
 if __name__ == "__main__":

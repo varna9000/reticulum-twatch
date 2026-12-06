@@ -6,8 +6,9 @@ Produces 4 MiB merged images flashable at 0x0 with esptool:
   - tools/firmware/twatch_s3_firmware.bin     (Octal PSRAM + 240x240 ST7789 + BMA423)
 
 Each image combines:
-  0x000000 .. 0x1FFFFF  Official MicroPython v1.29.0 ESP32-S3 binary with a 2 MiB `vfs`
-                        partition entry added to the ESP-IDF partition table at 0x8000.
+  0x000000 .. 0x1FFFFF  Custom MicroPython v1.29.0 ESP32-S3 BLE-PM binary (ESP-IDF
+                        FreeRTOS Tickless Idle + BLE Modem Sleep + Automatic Light Sleep)
+                        with a 2 MiB `vfs` partition entry added at 0x8000.
   0x200000 .. 0x3FFFFF  Pre-populated LittleFS2 VFS containing board_id.py, watch firmware,
                         uP-reticulum (urns), native ed25519_iram.mpy, and lora-sx126x.
 """
@@ -28,8 +29,8 @@ VFS_SIZE = 0x200000  # 2 MiB -> 4.00 MiB total merged image
 BLOCK_SIZE = 4096
 
 BASE_BINS = {
-    "twatch_ultra": os.path.join(FW_DIR, "ESP32_GENERIC_S3-20260824-v1.29.0.bin"),
-    "twatch_s3": os.path.join(FW_DIR, "ESP32_GENERIC_S3-SPIRAM_OCT-20260824-v1.29.0.bin"),
+    "twatch_ultra": os.path.join(FW_DIR, "TWATCH_ULTRA-v1.29.0-ble-pm.bin"),
+    "twatch_s3": os.path.join(FW_DIR, "TWATCH_S3-v1.29.0-ble-pm.bin"),
 }
 
 SHARED_HW = (

@@ -131,12 +131,18 @@ class CO5300:
     def wake(self):
         if self._asleep:
             self._init_spi()
-            self._cmd(0x11)  # Sleep Out
+            # Re-assert SPI/RGB565/brightness registers in case long VCI_EN=0 reset panel state
+            self._cmd(0xFE, b"\x00")
+            self._cmd(0xC4, b"\x80")  # SPI interface mode
+            self._cmd(0x3A, b"\x55")  # RGB565 16-bit color
+            self._cmd(0x53, b"\x20")  # Brightness control block on
+            self._cmd(0x63, b"\xFF")  # HBM brightness
+            self._cmd(0x11)           # Sleep Out
             time.sleep_ms(120)
-            self._cmd(0x29)  # Display On
+            self._cmd(0x29)           # Display On
             time.sleep_ms(20)
-            self.set_brightness(self._brightness)
             self._asleep = False
+            self.set_brightness(self._brightness)
 
     def _set_window(self, x0, y0, x1, y1):
         w = self._win

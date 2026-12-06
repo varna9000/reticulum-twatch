@@ -1,0 +1,570 @@
+diff --git a/extmod/modbluetooth.c b/extmod/modbluetooth.c
+index ffa4078..ffd2146 100644
+--- a/extmod/modbluetooth.c
++++ b/extmod/modbluetooth.c
+@@ -1283,6 +1283,9 @@ static mp_obj_t invoke_irq_handler(uint16_t event,
+     if (ts_orig == NULL) {
+         MP_THREAD_GIL_EXIT();
+         mp_thread_set_state(ts_orig);
++        #ifdef MICROPY_SCHED_HOOK_SCHEDULED
++        MICROPY_SCHED_HOOK_SCHEDULED;
++        #endif
+     }
+ 
+     return result;
+diff --git a/extmod/nimble/modbluetooth_nimble.c b/extmod/nimble/modbluetooth_nimble.c
+index 6b000f7..da58af7 100644
+--- a/extmod/nimble/modbluetooth_nimble.c
++++ b/extmod/nimble/modbluetooth_nimble.c
+@@ -584,12 +584,20 @@ void nimble_reset_gatts_bss(void) {
+     // These variables are defined in ble_hs.c and are only ever incremented
+     // (during service registration) and never reset.
+     // See https://github.com/apache/mynewt-nimble/issues/896
++    #if defined(ble_hs_max_attrs)
++    if (ble_hs_state_ctx != NULL) {
++        ble_hs_max_attrs = 0;
++        ble_hs_max_services = 0;
++        ble_hs_max_client_configs = 0;
++    }
++    #else
+     extern uint16_t ble_hs_max_attrs;
+     extern uint16_t ble_hs_max_services;
+     extern uint16_t ble_hs_max_client_configs;
+     ble_hs_max_attrs = 0;
+     ble_hs_max_services = 0;
+     ble_hs_max_client_configs = 0;
++    #endif
+ }
+ 
+ int mp_bluetooth_init(void) {
+diff --git a/ports/esp32/machine_pin.c b/ports/esp32/machine_pin.c
+index efe6733..66a060c 100644
+--- a/ports/esp32/machine_pin.c
++++ b/ports/esp32/machine_pin.c
+@@ -95,6 +95,18 @@ static void machine_pin_isr_handler(void *arg) {
+     mp_hal_wake_main_task_from_isr();
+ }
+ 
++void machine_pin_schedule_irq(int pin) {
++    if (pin >= 0 && pin < (int)MP_ARRAY_SIZE(machine_pin_obj_table)) {
++        const machine_pin_obj_t *self = &machine_pin_obj_table[pin];
++        if (self->base.type != NULL) {
++            mp_obj_t handler = MP_STATE_PORT(machine_pin_irq_handler)[pin];
++            if (handler != MP_OBJ_NULL && handler != mp_const_none) {
++                mp_sched_schedule(handler, MP_OBJ_FROM_PTR(self));
++            }
++        }
++    }
++}
++
+ static const machine_pin_obj_t *machine_pin_find(mp_obj_t pin_in) {
+     if (mp_obj_is_type(pin_in, &machine_pin_type)) {
+         return pin_in;
+diff --git a/ports/esp32/modesp32.c b/ports/esp32/modesp32.c
+index 7a4eb86..8529d9c 100644
+--- a/ports/esp32/modesp32.c
++++ b/ports/esp32/modesp32.c
+@@ -31,6 +31,12 @@
+ #include <sys/time.h>
+ #include "driver/gpio.h"
+ #include "esp_heap_caps.h"
++#include "esp_pm.h"
++#include "esp_sleep.h"
++#include "esp_freertos_hooks.h"
++#include "esp_private/pm_impl.h"
++#include "soc/gpio_struct.h"
++#include "hal/gpio_ll.h"
+ #include "multi_heap.h"
+ 
+ #include "py/nlr.h"
+@@ -41,6 +47,9 @@
+ #include "modmachine.h"
+ #include "machine_rtc.h"
+ #include "modesp32.h"
++#if MICROPY_PY_BLUETOOTH && MICROPY_BLUETOOTH_NIMBLE
++#include "host/ble_hs.h"
++#endif
+ 
+ // These private includes are needed for idf_heap_info.
+ #define MULTI_HEAP_FREERTOS
+@@ -315,6 +324,243 @@ static mp_obj_t esp32_idf_task_info(void) {
+ static MP_DEFINE_CONST_FUN_OBJ_0(esp32_idf_task_info_obj, esp32_idf_task_info);
+ #endif
+ 
++#if CONFIG_PM_ENABLE && CONFIG_FREERTOS_USE_TICKLESS_IDLE
++
++#define PM_MAX_WAKE_PINS 8
++
++typedef struct {
++    gpio_num_t pin;
++    uint8_t level;
++    uint8_t saved_int_type;
++    uint8_t armed;
++} pm_wake_pin_t;
++
++static DRAM_ATTR pm_wake_pin_t s_pm_wake_pins[PM_MAX_WAKE_PINS];
++static DRAM_ATTR int s_pm_wake_pin_count = 0;
++static DRAM_ATTR volatile uint64_t s_pm_gpio_wake_mask = 0;
++static DRAM_ATTR volatile uint64_t s_pm_last_gpio_wake_mask = 0;
++static DRAM_ATTR volatile uint32_t s_pm_sleep_count = 0;
++static DRAM_ATTR volatile uint64_t s_pm_sleep_total_us = 0;
++static DRAM_ATTR volatile int s_pm_last_wakeup_cause = 0;
++static bool s_pm_hooks_registered = false;
++
++static bool IRAM_ATTR pm_should_skip_light_sleep(void) {
++    if (s_pm_gpio_wake_mask != 0) {
++        return true;
++    }
++    int count = s_pm_wake_pin_count;
++    for (int i = 0; i < count; i++) {
++        gpio_num_t pin = s_pm_wake_pins[i].pin;
++        if (gpio_ll_get_level(&GPIO, pin) == s_pm_wake_pins[i].level) {
++            s_pm_gpio_wake_mask |= (1ULL << pin);
++            return true;
++        }
++    }
++    return false;
++}
++
++#if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
++static esp_err_t IRAM_ATTR pm_enter_light_sleep_cb(int64_t sleep_time_us, void *arg) {
++    (void)sleep_time_us;
++    (void)arg;
++    int count = s_pm_wake_pin_count;
++    for (int i = 0; i < count; i++) {
++        gpio_num_t pin = s_pm_wake_pins[i].pin;
++        s_pm_wake_pins[i].saved_int_type = GPIO.pin[pin].int_type;
++        gpio_ll_set_intr_type(&GPIO, pin, s_pm_wake_pins[i].level ? GPIO_INTR_HIGH_LEVEL : GPIO_INTR_LOW_LEVEL);
++        gpio_ll_wakeup_enable(&GPIO, pin);
++        s_pm_wake_pins[i].armed = 1;
++    }
++    return ESP_OK;
++}
++
++static esp_err_t IRAM_ATTR pm_exit_light_sleep_cb(int64_t sleep_time_us, void *arg) {
++    (void)arg;
++    int count = s_pm_wake_pin_count;
++    for (int i = 0; i < count; i++) {
++        if (s_pm_wake_pins[i].armed) {
++            gpio_num_t pin = s_pm_wake_pins[i].pin;
++            gpio_ll_wakeup_disable(&GPIO, pin);
++            gpio_ll_set_intr_type(&GPIO, pin, (gpio_int_type_t)s_pm_wake_pins[i].saved_int_type);
++            s_pm_wake_pins[i].armed = 0;
++        }
++    }
++    if (sleep_time_us > 0) {
++        s_pm_sleep_count++;
++        s_pm_sleep_total_us += (uint64_t)sleep_time_us;
++        esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
++        s_pm_last_wakeup_cause = (int)cause;
++        if (cause == ESP_SLEEP_WAKEUP_GPIO) {
++            for (int i = 0; i < count; i++) {
++                gpio_num_t pin = s_pm_wake_pins[i].pin;
++                if (gpio_ll_get_level(&GPIO, pin) == s_pm_wake_pins[i].level) {
++                    s_pm_gpio_wake_mask |= (1ULL << pin);
++                }
++            }
++            if (s_pm_gpio_wake_mask == 0) {
++                // Short pulse already de-asserted before exit_cb sampled it; still wake main task.
++                s_pm_gpio_wake_mask = (1ULL << 63);
++            }
++        }
++    }
++    return ESP_OK;
++}
++#endif
++
++static bool pm_wake_idle_hook(void) {
++    uint64_t mask = s_pm_gpio_wake_mask;
++    if (mask != 0) {
++        s_pm_gpio_wake_mask = 0;
++        s_pm_last_gpio_wake_mask |= (mask & ~(1ULL << 63));
++        uint64_t pin_mask = mask & ~(1ULL << 63);
++        while (pin_mask != 0) {
++            int pin = __builtin_ctzll(pin_mask);
++            pin_mask &= (pin_mask - 1);
++            machine_pin_schedule_irq(pin);
++        }
++        mp_hal_wake_main_task();
++    }
++    return true;
++}
++
++static void pm_ensure_hooks_registered(void) {
++    if (!s_pm_hooks_registered) {
++        #if CONFIG_PM_LIGHT_SLEEP_CALLBACKS
++        esp_pm_sleep_cbs_register_config_t cbs = {
++            .enter_cb = pm_enter_light_sleep_cb,
++            .exit_cb = pm_exit_light_sleep_cb,
++            .enter_cb_user_arg = NULL,
++            .exit_cb_user_arg = NULL,
++            .enter_cb_prior = 0,
++            .exit_cb_prior = 0,
++        };
++        check_esp_err(esp_pm_light_sleep_register_cbs(&cbs));
++        #endif
++        check_esp_err(esp_pm_register_skip_light_sleep_callback(pm_should_skip_light_sleep));
++        check_esp_err(esp_register_freertos_idle_hook(pm_wake_idle_hook));
++        s_pm_hooks_registered = true;
++    }
++}
++
++static mp_obj_t esp32_set_pm(size_t n_args, const mp_obj_t *args) {
++    int max_mhz = mp_obj_get_int(args[0]);
++    int min_mhz = mp_obj_get_int(args[1]);
++    bool light_sleep = (n_args >= 3) ? mp_obj_is_true(args[2]) : false;
++
++    if (light_sleep) {
++        pm_ensure_hooks_registered();
++    }
++
++    esp_pm_config_t pm = {
++        .max_freq_mhz = max_mhz,
++        .min_freq_mhz = min_mhz,
++        .light_sleep_enable = light_sleep,
++    };
++    check_esp_err(esp_pm_configure(&pm));
++    return mp_const_none;
++}
++static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(esp32_set_pm_obj, 2, 3, esp32_set_pm);
++
++static mp_obj_t esp32_pm_wake_pins(mp_obj_t pins_obj) {
++    pm_ensure_hooks_registered();
++
++    pm_wake_pin_t next_pins[PM_MAX_WAKE_PINS];
++    int next_count = 0;
++
++    if (pins_obj != mp_const_none) {
++        size_t len = 0;
++        mp_obj_t *items = NULL;
++        mp_obj_get_array(pins_obj, &len, &items);
++        if (len > PM_MAX_WAKE_PINS) {
++            mp_raise_ValueError(MP_ERROR_TEXT("too many wake pins"));
++        }
++        for (size_t i = 0; i < len; i++) {
++            size_t pair_len = 0;
++            mp_obj_t *pair = NULL;
++            mp_obj_get_array(items[i], &pair_len, &pair);
++            if (pair_len != 2) {
++                mp_raise_ValueError(MP_ERROR_TEXT("expected (pin, level)"));
++            }
++            gpio_num_t pin = machine_pin_get_id(pair[0]);
++            if (!GPIO_IS_VALID_GPIO(pin)) {
++                mp_raise_ValueError(MP_ERROR_TEXT("invalid pin"));
++            }
++            uint8_t level = mp_obj_is_true(pair[1]) ? 1 : 0;
++            gpio_sleep_sel_dis(pin);
++            next_pins[next_count].pin = pin;
++            next_pins[next_count].level = level;
++            next_pins[next_count].saved_int_type = 0;
++            next_pins[next_count].armed = 0;
++            next_count++;
++        }
++    }
++
++    mp_uint_t state = MICROPY_BEGIN_ATOMIC_SECTION();
++    s_pm_wake_pin_count = 0;
++    memcpy(s_pm_wake_pins, next_pins, sizeof(pm_wake_pin_t) * next_count);
++    s_pm_wake_pin_count = next_count;
++    s_pm_gpio_wake_mask = 0;
++    MICROPY_END_ATOMIC_SECTION(state);
++
++    if (next_count > 0) {
++        check_esp_err(esp_sleep_enable_gpio_wakeup());
++    } else {
++        esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
++    }
++    return mp_const_none;
++}
++static MP_DEFINE_CONST_FUN_OBJ_1(esp32_pm_wake_pins_obj, esp32_pm_wake_pins);
++
++static mp_obj_t esp32_pm_stats(size_t n_args, const mp_obj_t *args) {
++    bool reset = (n_args >= 1) ? mp_obj_is_true(args[0]) : false;
++    mp_uint_t state = MICROPY_BEGIN_ATOMIC_SECTION();
++    uint32_t count = s_pm_sleep_count;
++    uint64_t total_us = s_pm_sleep_total_us;
++    int cause = s_pm_last_wakeup_cause;
++    uint64_t gpio_mask = s_pm_last_gpio_wake_mask;
++    if (reset) {
++        s_pm_sleep_count = 0;
++        s_pm_sleep_total_us = 0;
++        s_pm_last_wakeup_cause = 0;
++        s_pm_last_gpio_wake_mask = 0;
++    }
++    MICROPY_END_ATOMIC_SECTION(state);
++
++    mp_obj_t out[4] = {
++        mp_obj_new_int_from_uint(count),
++        mp_obj_new_int_from_ull(total_us),
++        MP_OBJ_NEW_SMALL_INT(cause),
++        mp_obj_new_int_from_ull(gpio_mask),
++    };
++    return mp_obj_new_tuple(4, out);
++}
++static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(esp32_pm_stats_obj, 0, 1, esp32_pm_stats);
++
++#endif // CONFIG_PM_ENABLE && CONFIG_FREERTOS_USE_TICKLESS_IDLE
++
++#if MICROPY_PY_BLUETOOTH && MICROPY_BLUETOOTH_NIMBLE
++static mp_obj_t esp32_ble_update_conn_params(size_t n_args, const mp_obj_t *args) {
++    (void)n_args;
++    uint16_t conn_handle = (uint16_t)mp_obj_get_int(args[0]);
++    int min_ms = mp_obj_get_int(args[1]);
++    int max_ms = mp_obj_get_int(args[2]);
++    int latency = mp_obj_get_int(args[3]);
++    int timeout_ms = mp_obj_get_int(args[4]);
++
++    struct ble_gap_upd_params params = {
++        .itvl_min = (uint16_t)((min_ms * 4) / 5),
++        .itvl_max = (uint16_t)((max_ms * 4) / 5),
++        .latency = (uint16_t)latency,
++        .supervision_timeout = (uint16_t)(timeout_ms / 10),
++        .min_ce_len = 0,
++        .max_ce_len = 0,
++    };
++    int rc = ble_gap_update_params(conn_handle, &params);
++    return MP_OBJ_NEW_SMALL_INT(rc);
++}
++static MP_DEFINE_CONST_FUN_OBJ_VAR_BETWEEN(esp32_ble_update_conn_params_obj, 5, 5, esp32_ble_update_conn_params);
++#endif
++
+ static const mp_rom_map_elem_t esp32_module_globals_table[] = {
+     { MP_ROM_QSTR(MP_QSTR___name__), MP_ROM_QSTR(MP_QSTR_esp32) },
+ 
+@@ -343,6 +589,14 @@ static const mp_rom_map_elem_t esp32_module_globals_table[] = {
+     #if CONFIG_FREERTOS_USE_TRACE_FACILITY
+     { MP_ROM_QSTR(MP_QSTR_idf_task_info), MP_ROM_PTR(&esp32_idf_task_info_obj) },
+     #endif
++    #if CONFIG_PM_ENABLE && CONFIG_FREERTOS_USE_TICKLESS_IDLE
++    { MP_ROM_QSTR(MP_QSTR_set_pm), MP_ROM_PTR(&esp32_set_pm_obj) },
++    { MP_ROM_QSTR(MP_QSTR_pm_wake_pins), MP_ROM_PTR(&esp32_pm_wake_pins_obj) },
++    { MP_ROM_QSTR(MP_QSTR_pm_stats), MP_ROM_PTR(&esp32_pm_stats_obj) },
++    #endif
++    #if MICROPY_PY_BLUETOOTH && MICROPY_BLUETOOTH_NIMBLE
++    { MP_ROM_QSTR(MP_QSTR_ble_update_conn_params), MP_ROM_PTR(&esp32_ble_update_conn_params_obj) },
++    #endif
+ 
+     { MP_ROM_QSTR(MP_QSTR_NVS), MP_ROM_PTR(&esp32_nvs_type) },
+     { MP_ROM_QSTR(MP_QSTR_Partition), MP_ROM_PTR(&esp32_partition_type) },
+diff --git a/ports/esp32/modespnow.c b/ports/esp32/modespnow.c
+index c7a9c6e..7d8608c 100644
+--- a/ports/esp32/modespnow.c
++++ b/ports/esp32/modespnow.c
+@@ -401,7 +401,7 @@ static int ringbuf_get_bytes_wait(ringbuf_t *r, uint8_t *data, size_t len, mp_in
+     int status = 0;
+     while (((status = ringbuf_get_bytes(r, data, len)) == -1)
+            && (timeout_ms < 0 || (mp_uint_t)(mp_hal_ticks_ms() - start) < (mp_uint_t)timeout_ms)) {
+-        MICROPY_EVENT_POLL_HOOK;
++        mp_event_wait_ms(10);
+     }
+     return status;
+ }
+@@ -491,7 +491,7 @@ static void _wait_for_pending_responses(esp_espnow_obj_t *self) {
+         }
+         if (t > PENDING_RESPONSES_BUSY_POLL_MS) {
+             // After 10ms of busy waiting give other tasks a look in.
+-            MICROPY_EVENT_POLL_HOOK;
++            mp_event_wait_ms(10);
+         }
+     }
+ }
+@@ -532,7 +532,7 @@ static mp_obj_t espnow_send(size_t n_args, const mp_obj_t *args) {
+     mp_uint_t start = mp_hal_ticks_ms();
+     while ((ESP_ERR_ESPNOW_NO_MEM == (err = esp_now_send(peer, message.buf, message.len)))
+            && (mp_uint_t)(mp_hal_ticks_ms() - start) < (mp_uint_t)DEFAULT_SEND_TIMEOUT_MS) {
+-        MICROPY_EVENT_POLL_HOOK;
++        mp_event_wait_ms(10);
+     }
+     check_esp_err(err);           // Will raise OSError if e != ESP_OK
+     // Increment the sent packet count. If peer_addr==NULL msg will be
+diff --git a/ports/esp32/modmachine.h b/ports/esp32/modmachine.h
+index 12e0d68..5f6e02a 100644
+--- a/ports/esp32/modmachine.h
++++ b/ports/esp32/modmachine.h
+@@ -17,6 +17,7 @@ void machine_init(void);
+ void machine_deinit(void);
+ void machine_pins_init(void);
+ void machine_pins_deinit(void);
++void machine_pin_schedule_irq(int pin);
+ void machine_pwm_deinit_all(void);
+ // TODO: void machine_rmt_deinit_all(void);
+ void machine_timer_deinit_all(void);
+diff --git a/ports/esp32/mpconfigport.h b/ports/esp32/mpconfigport.h
+index 938f26e..d4bd3fe 100644
+--- a/ports/esp32/mpconfigport.h
++++ b/ports/esp32/mpconfigport.h
+@@ -313,28 +313,13 @@ void *esp_native_code_commit(void *, size_t, void *);
+ #define MICROPY_PY_SOCKET_EVENTS_HANDLER
+ #endif
+ 
+-#if MICROPY_PY_THREAD
+-#define MICROPY_EVENT_POLL_HOOK \
++#define MICROPY_INTERNAL_EVENT_HOOK \
+     do { \
+-        mp_handle_pending(MP_HANDLE_PENDING_CALLBACKS_AND_EXCEPTIONS); \
+         MICROPY_PY_SOCKET_EVENTS_HANDLER \
+-        MP_THREAD_GIL_EXIT(); \
+-        ulTaskNotifyTake(pdFALSE, 1); \
+-        MP_THREAD_GIL_ENTER(); \
+-    } while (0);
+-#else
+-#if CONFIG_IDF_TARGET_ARCH_RISCV
+-#define MICROPY_PY_WAIT_FOR_INTERRUPT asm volatile ("wfi\n")
+-#else
+-#define MICROPY_PY_WAIT_FOR_INTERRUPT asm volatile ("waiti 0\n")
+-#endif
+-#define MICROPY_EVENT_POLL_HOOK \
+-    do { \
+-        mp_handle_pending(MP_HANDLE_PENDING_CALLBACKS_AND_EXCEPTIONS); \
+-        MICROPY_PY_SOCKET_EVENTS_HANDLER \
+-            MICROPY_PY_WAIT_FOR_INTERRUPT; \
+-    } while (0);
+-#endif
++    } while (0)
++
++#define MICROPY_INTERNAL_WFE(TIMEOUT_MS) mp_hal_wait_event_ms(TIMEOUT_MS)
++#define MICROPY_SCHED_HOOK_SCHEDULED mp_hal_wake_main_task_any()
+ 
+ // Functions that should go in IRAM
+ // For ESP32 with SPIRAM workaround, firmware is larger and uses more static IRAM,
+diff --git a/ports/esp32/mphalport.c b/ports/esp32/mphalport.c
+index a0a3860..2feb781 100644
+--- a/ports/esp32/mphalport.c
++++ b/ports/esp32/mphalport.c
+@@ -144,7 +144,7 @@ int mp_hal_stdin_rx_chr(void) {
+             return dupterm_c;
+         }
+         #endif
+-        MICROPY_EVENT_POLL_HOOK
++        mp_event_wait_indefinite();
+     }
+ }
+ 
+@@ -216,7 +216,12 @@ void mp_hal_delay_ms(mp_uint_t ms) {
+             dt = t1 - t0;
+             break;
+         } else {
+-            ulTaskNotifyTake(pdFALSE, 1);
++            uint64_t rem_ms = (us - dt) / 1000ULL;
++            TickType_t ticks = pdMS_TO_TICKS(rem_ms);
++            if (ticks == 0) {
++                ticks = 1;
++            }
++            ulTaskNotifyTake(pdTRUE, ticks);
+             MP_THREAD_GIL_ENTER();
+         }
+     }
+@@ -261,18 +266,63 @@ uint64_t mp_hal_time_ns(void) {
+ 
+ // Wake up the main task if it is sleeping.
+ void mp_hal_wake_main_task(void) {
+-    xTaskNotifyGive(mp_main_task_handle);
++    if (mp_main_task_handle != NULL) {
++        xTaskNotifyGive(mp_main_task_handle);
++    }
+ }
+ 
+ // Wake up the main task if it is sleeping, to be called from an ISR.
+-void mp_hal_wake_main_task_from_isr(void) {
+-    BaseType_t xHigherPriorityTaskWoken = pdFALSE;
+-    vTaskNotifyGiveFromISR(mp_main_task_handle, &xHigherPriorityTaskWoken);
+-    if (xHigherPriorityTaskWoken == pdTRUE) {
+-        portYIELD_FROM_ISR();
++void IRAM_ATTR mp_hal_wake_main_task_from_isr(void) {
++    if (mp_main_task_handle != NULL) {
++        BaseType_t xHigherPriorityTaskWoken = pdFALSE;
++        vTaskNotifyGiveFromISR(mp_main_task_handle, &xHigherPriorityTaskWoken);
++        if (xHigherPriorityTaskWoken == pdTRUE) {
++            portYIELD_FROM_ISR();
++        }
+     }
+ }
+ 
++// Wake up the main task from either ISR or normal task context.
++void IRAM_ATTR mp_hal_wake_main_task_any(void) {
++    if (xPortInIsrContext()) {
++        mp_hal_wake_main_task_from_isr();
++    } else {
++        mp_hal_wake_main_task();
++    }
++}
++
++// Suspend the main task until an event wakes it or timeout_ms elapses.
++// Allows FreeRTOS tickless idle to enter automatic light sleep cleanly.
++void mp_hal_wait_event_ms(int32_t timeout_ms) {
++    #if MICROPY_PY_THREAD
++    if (MP_STATE_VM(sched_state) == MP_SCHED_PENDING
++        || MP_STATE_MAIN_THREAD(mp_pending_exception) != MP_OBJ_NULL) {
++        return;
++    }
++    TickType_t ticks;
++    if (timeout_ms < 0) {
++        ticks = portMAX_DELAY;
++    } else if (timeout_ms == 0) {
++        ticks = 0;
++    } else {
++        ticks = pdMS_TO_TICKS(timeout_ms);
++        if (ticks == 0) {
++            ticks = 1;
++        }
++    }
++    MP_THREAD_GIL_EXIT();
++    ulTaskNotifyTake(pdTRUE, ticks);
++    MP_THREAD_GIL_ENTER();
++    #else
++    (void)timeout_ms;
++    #if CONFIG_IDF_TARGET_ARCH_RISCV
++    asm volatile ("wfi\n");
++    #else
++    asm volatile ("waiti 0\n");
++    #endif
++    #endif
++}
++
+ void mp_hal_get_random(size_t n, uint8_t *buf) {
+     uint32_t r = 0;
+     for (int i = 0; i < n; i++) {
+diff --git a/ports/esp32/mphalport.h b/ports/esp32/mphalport.h
+index daaceda..2528807 100644
+--- a/ports/esp32/mphalport.h
++++ b/ports/esp32/mphalport.h
+@@ -110,6 +110,8 @@ uint32_t mp_hal_get_cpu_freq(void);
+ // Wake up the main task if it is sleeping
+ void mp_hal_wake_main_task(void);
+ void mp_hal_wake_main_task_from_isr(void);
++void mp_hal_wake_main_task_any(void);
++void mp_hal_wait_event_ms(int32_t timeout_ms);
+ 
+ // C-level pin HAL
+ #include "py/obj.h"
+diff --git a/ports/esp32/network_wlan.c b/ports/esp32/network_wlan.c
+index 9824ea8..fdb4917 100644
+--- a/ports/esp32/network_wlan.c
++++ b/ports/esp32/network_wlan.c
+@@ -303,7 +303,7 @@ static mp_obj_t network_wlan_active(size_t n_args, const mp_obj_t *args) {
+ 
+         // Wait for the interface to be in the correct state.
+         while (self->active != active) {
+-            MICROPY_EVENT_POLL_HOOK;
++            mp_event_wait_ms(10);
+         }
+     }
+ 
+@@ -795,7 +795,7 @@ static const mp_rom_map_elem_t wlan_if_locals_dict_table[] = {
+     { MP_ROM_QSTR(MP_QSTR_SEC_WPA3_ENT), MP_ROM_INT(WIFI_AUTH_WPA3_ENTERPRISE) },
+     { MP_ROM_QSTR(MP_QSTR_SEC_WPA2_WPA3_ENT), MP_ROM_INT(WIFI_AUTH_WPA2_WPA3_ENTERPRISE) },
+     #endif
+-    #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
++    #if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 3)
+     { MP_ROM_QSTR(MP_QSTR_SEC_WPA_ENT), MP_ROM_INT(WIFI_AUTH_WPA_ENTERPRISE) },
+     #endif
+ 
+@@ -810,7 +810,7 @@ static const mp_rom_map_elem_t wlan_if_locals_dict_table[] = {
+ };
+ static MP_DEFINE_CONST_DICT(wlan_if_locals_dict, wlan_if_locals_dict_table);
+ 
+-#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 5, 0)
++#if ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 3)
+ _Static_assert(WIFI_AUTH_MAX == 17, "Synchronize WIFI_AUTH_XXX constants with the ESP-IDF. Look at esp-idf/components/esp_wifi/include/esp_wifi_types_generic.h");
+ #elif ESP_IDF_VERSION >= ESP_IDF_VERSION_VAL(5, 4, 0)
+ _Static_assert(WIFI_AUTH_MAX == 16, "Synchronize WIFI_AUTH_XXX constants with the ESP-IDF. Look at esp-idf/components/esp_wifi/include/esp_wifi_types_generic.h");

@@ -82,23 +82,50 @@ class TestUltraPowerOptimizations(unittest.TestCase):
             time.sleep_ms = lambda ms: None
 
     def test_axp2101_ultra_adc_and_sleep_rails(self):
-        from hw.axp2101 import AXP2101, _REG_ADC_EN, _REG_LDO_ONOFF0
+        from hw.axp2101 import (
+            AXP2101,
+            _REG_CHG_GAUGE_EN,
+            _REG_ADC_EN,
+            _REG_DCDC_ONOFF,
+            _REG_LDO_ONOFF0,
+            _REG_LDO_ONOFF1,
+            _REG_ALDO4_VOL,
+            _REG_CHGLED,
+            _REG_ITERM_CHG,
+            _REG_BTN_BAT_VOL,
+            _REG_GAUGE_CTRL,
+        )
         i2c = _ExtendedFakeI2C()
         pmu = AXP2101(i2c)
         pmu.init_watch()
 
+        # Reg 0x18: cell chg (bit 1) + button RTC chg (bit 2) + gauge (bit 3) ON; watchdog (bit 0) OFF!
+        self.assertEqual(i2c.mem[(0x34, _REG_CHG_GAUGE_EN)] & 0x0F, 0x0E)
+        # Unused DCDC2..5 and DLDO2 must be OFF; only DCDC1 (0x01) ON
+        self.assertEqual(i2c.mem[(0x34, _REG_DCDC_ONOFF)], 0x01)
+        self.assertEqual(i2c.mem[(0x34, _REG_LDO_ONOFF1)], 0x00)
+        # CHGLED manual HiZ, 50 mA termination, 3.3V backup battery, fuel gauge calibrated
+        self.assertEqual(i2c.mem[(0x34, _REG_CHGLED)], 0x00)
+        self.assertEqual(i2c.mem[(0x34, _REG_ITERM_CHG)], 0x12)
+        self.assertEqual(i2c.mem[(0x34, _REG_BTN_BAT_VOL)], 0x07)
+        self.assertTrue(i2c.mem[(0x34, _REG_GAUGE_CTRL)] & 0x10)
+        # ALDO4 (BHI260AP VDD1V8) MUST be 1800 mV (step 13 = (1800-500)//100), NOT 3300 mV!
+        self.assertEqual(i2c.mem[(0x34, _REG_ALDO4_VOL)], 13)
+
         # Active ADC mask only enables VBAT + TS + VBUS (0x07), not all 6 ADCs
         self.assertEqual(i2c.mem[(0x34, _REG_ADC_EN)], 0x07)
 
-        # Sleep ADC mask drops to VBAT-only (0x01)
+        # Sleep ADC mask disables ALL ADCs (0x00 per LilyGoLib)
         pmu.set_sleep_adcs(True)
-        self.assertEqual(i2c.mem[(0x34, _REG_ADC_EN)], 0x01)
+        self.assertEqual(i2c.mem[(0x34, _REG_ADC_EN)], 0x00)
         pmu.set_sleep_adcs(False)
         self.assertEqual(i2c.mem[(0x34, _REG_ADC_EN)], 0x07)
 
         # Sleep rails keep ALDO2 (Display, avoids +600 uA back-feed) + ALDO3 (LoRa) only
         pmu.ensure_ultra_sleep_rails(keep_imu=False, keep_gnss=False)
         self.assertEqual(i2c.mem[(0x34, _REG_LDO_ONOFF0)], 0x02 | 0x04)
+        self.assertEqual(i2c.mem[(0x34, _REG_DCDC_ONOFF)], 0x01)
+        self.assertEqual(i2c.mem[(0x34, _REG_LDO_ONOFF1)], 0x00)
 
         # With wrist-wake IMU active, ALDO4 (0x08) is kept on
         pmu.ensure_ultra_sleep_rails(keep_imu=True, keep_gnss=False)
@@ -166,11 +193,60 @@ class TestUltraPowerOptimizations(unittest.TestCase):
             touch.read_point()
             self.assertEqual(i2c.reads, 1)
 
+            # sleep() sends CST9217 debug mode (0xD101) + sleep mode (0xD105) -> ~3.4 uA
+            touch.sleep()
+            self.assertIn((0x1A, b"\xD1\x01", True), i2c.raw_writes)
+            self.assertIn((0x1A, b"\xD1\x05", True), i2c.raw_writes)
+
             # reset_state clears gesture tracking cleanly
             touch._down = True
+            touch._swiped = True
             touch.reset_state()
             self.assertFalse(touch._down)
+            self.assertFalse(touch._swiped)
             self.assertFalse(touch._irq_fired)
+
+            # Mid-swipe instant trigger + dropped-frame resilience + no spurious tap on lift-off
+            frames = []
+            def _make_cst_frame(x, y, event=0x06, num=1):
+                b = bytearray(15)
+                b[0] = event & 0x0F
+                b[1] = (x >> 4) & 0xFF
+                b[2] = (y >> 4) & 0xFF
+                b[3] = ((x & 0x0F) << 4) | (y & 0x0F)
+                b[5] = num
+                b[6] = 0xAB
+                return b
+
+            def _read_into(addr, buf):
+                src = frames.pop(0) if frames else bytearray(15)
+                for k in range(len(buf)):
+                    buf[k] = src[k]
+            i2c.readfrom_into = _read_into
+
+            # Touch down at (100, 250)
+            frames.append(_make_cst_frame(100, 250))
+            touch._irq.fire_irq()
+            self.assertIsNone(touch.poll_gesture())
+            self.assertTrue(touch._down)
+
+            # No new IRQ yet (empty poll within 65 ms) -> must NOT drop the drag!
+            self.assertIsNone(touch.poll_gesture())
+            self.assertTrue(touch._down)
+
+            # Move to (150, 255) -> dx=50 >= 42 -> instant GESTURE_RIGHT mid-drag!
+            frames.append(_make_cst_frame(150, 255))
+            touch._irq.fire_irq()
+            g = touch.poll_gesture()
+            self.assertEqual(g, (cst_mod.GESTURE_RIGHT, 150, 255))
+            self.assertTrue(touch._swiped)
+
+            # Hardware lift-up (event=0x00) after swipe -> must NOT emit a spurious tap!
+            frames.append(_make_cst_frame(150, 255, event=0x00, num=0))
+            touch._irq.fire_irq()
+            self.assertIsNone(touch.poll_gesture())
+            self.assertFalse(touch._down)
+            self.assertFalse(touch._swiped)
         finally:
             cst_mod.Pin = orig_pin
 
@@ -197,21 +273,31 @@ class TestUltraPowerOptimizations(unittest.TestCase):
             self.assertFalse(imu.poll_wrist_wake())
             self.assertEqual(i2c.reads, reads_after_suspend)
 
-            # Resume re-enables 12.5 Hz with 200 ms FIFO batching
+            # Resume re-enables hardware WRIST_TILT_GESTURE (SID 67) at 1.0 Hz, latency 0
             imu.resume()
             self.assertFalse(imu._suspended)
-            # Last command write to _REG_CHAN_CMD (0x00) should include latency=200 (0xC8)
             cmd_writes = [data for _, reg, data in i2c.writes if reg == 0x00]
             self.assertTrue(len(cmd_writes) >= 2)
-            self.assertEqual(cmd_writes[-1][9], 200)
+            # Payload starts at byte 4: SID=67 (0x43), rate=1.0f, latency=0
+            self.assertEqual(cmd_writes[-1][4], 67)
+            self.assertEqual(cmd_writes[-1][9], 0)
+            # Voltage constant must be 1800 mV (VDD1V8), never 3300 mV
+            self.assertEqual(bhi_mod.BHI260_VDD_MV, 1800)
         finally:
             bhi_mod.Pin = orig_pin
 
     def test_ultra_board_pmu_irq_gating_and_sleep_cycle(self):
         import hw.board_twatch_ultra as ultra_mod
         from hw.axp2101 import AXP2101, _REG_ADC_EN, _REG_LDO_ONOFF0
-        from hw.xl9555 import XL9555, PIN_DRV_EN, PIN_TOUCH_RST
+        from hw.xl9555 import XL9555, PIN_DRV_EN, PIN_DISP_EN, PIN_TOUCH_RST, PIN_SD_DETECT, PIN_LORA_RF_SW
         from hw.drv2605 import DRV2605, _REG_MODE
+
+        # Verify XL9555 pin mapping matches T-Watch Ultra schematic & pins_arduino.h
+        self.assertEqual(PIN_DRV_EN, 6)
+        self.assertEqual(PIN_DISP_EN, 7)
+        self.assertEqual(PIN_TOUCH_RST, 8)
+        self.assertEqual(PIN_SD_DETECT, 10)
+        self.assertEqual(PIN_LORA_RF_SW, 11)
 
         orig_pin = ultra_mod.Pin
         ultra_mod.Pin = _TrackingPin
@@ -253,23 +339,33 @@ class TestUltraPowerOptimizations(unittest.TestCase):
             b.poll_button()
             self.assertGreater(i2c.reads, reads_before)
 
-            # enter_sleep_hw holds TOUCH_RST=0, DRV2605 standby + EN=0, ADCs=0x01, resumes IMU
-            b.enter_sleep_hw(wrist_wake=True, gnss_active=False)
-            self.assertEqual(reset_called, [True])
-            self.assertEqual((b.io._out >> PIN_TOUCH_RST) & 1, 0)
+            # enter_sleep_hw on USB keeps ADCs=0x07 (preserves NTC thermal safety while charging)
+            b.enter_sleep_hw(wrist_wake=True, gnss_active=False, usb_power=True)
+            self.assertEqual(i2c.mem[(0x34, _REG_ADC_EN)], 0x07)
+
+            # enter_sleep_hw on battery sleeps CST9217, cuts VCI_EN (PIN_DISP_EN=0) & DRV_EN=0, ADCs=0x00, resumes IMU
+            b.io.set_output(PIN_DISP_EN, 1)
+            b.io.set_output(PIN_TOUCH_RST, 1)
+            slept.clear()
+            imu_events.clear()
+            b.enter_sleep_hw(wrist_wake=True, gnss_active=False, usb_power=False)
+            self.assertEqual(slept, [True])
+            self.assertEqual((b.io._out >> PIN_DISP_EN) & 1, 0)
+            self.assertEqual((b.io._out >> PIN_TOUCH_RST) & 1, 1)  # Kept HIGH during I2C deep sleep
             self.assertFalse(b._drv_enabled)
             self.assertEqual((b.io._out >> PIN_DRV_EN) & 1, 0)
             self.assertEqual(i2c.mem[(0x5A, _REG_MODE)], 0x40)
-            self.assertEqual(i2c.mem[(0x34, _REG_ADC_EN)], 0x01)
+            self.assertEqual(i2c.mem[(0x34, _REG_ADC_EN)], 0x00)
             self.assertEqual(i2c.mem[(0x34, _REG_LDO_ONOFF0)], 0x02 | 0x04 | 0x08)
             self.assertEqual(imu_events, ["resume", "reset"])
 
-            # exit_sleep_hw restores ADCs=0x07, suspends IMU, releases TOUCH_RST=1, keeps DRV off
+            # exit_sleep_hw restores ADCs=0x07, VCI_EN=1, suspends IMU, pulses TOUCH_RST->1, keeps DRV off
             b.exit_sleep_hw()
             self.assertEqual(i2c.mem[(0x34, _REG_ADC_EN)], 0x07)
+            self.assertEqual((b.io._out >> PIN_DISP_EN) & 1, 1)
             self.assertEqual(imu_events, ["resume", "reset", "suspend"])
             self.assertEqual((b.io._out >> PIN_TOUCH_RST) & 1, 1)
-            self.assertEqual(reset_called, [True, True])
+            self.assertEqual(reset_called, [True])
             self.assertFalse(b._drv_enabled)
         finally:
             ultra_mod.Pin = orig_pin
@@ -409,12 +505,14 @@ class TestUltraPowerOptimizations(unittest.TestCase):
             b.enter_sleep_hw(wrist_wake=True)
             self.assertFalse(b._drv_enabled)
             self.assertEqual(i2c.mem[(0x5A, _REG_MODE)], 0x40)
-            self.assertEqual(i2c.mem[(0x34, _REG_ADC_EN)], 0x01)
+            self.assertEqual(i2c.mem[(0x34, _REG_ADC_EN)], 0x00)
+            self.assertEqual(i2c.mem[(0x38, 0xA5)], 0x01)  # FT6336U monitor mode
             # ALDO2 (backlight) and BLDO2 (DRV) OFF; ALDO3 (disp/touch) and ALDO4 (LoRa) ON
             self.assertEqual(i2c.mem[(0x34, _REG_LDO_ONOFF0)], 0x04 | 0x08)
 
             b.exit_sleep_hw()
             self.assertEqual(i2c.mem[(0x34, _REG_ADC_EN)], 0x07)
+            self.assertEqual(i2c.mem[(0x38, 0xA5)], 0x00)  # FT6336U active mode
             self.assertTrue(b.imu._suspended)
             self.assertEqual(i2c.mem[(0x34, _REG_LDO_ONOFF0)], 0x02 | 0x04 | 0x08)
 
@@ -440,6 +538,51 @@ class TestUltraPowerOptimizations(unittest.TestCase):
             st_mod.SPI = orig_st_spi
             st_mod.Pin = orig_st_pin
             ft_mod.Pin = orig_ft_pin
+
+    def test_pm_wake_pins_and_ble_conn_param_negotiation(self):
+        import hw.board_twatch_ultra as ultra_mod
+        import hw.board_twatch_s3 as s3_mod
+        import radio.rnode_ble as ble_mod
+
+        # Ultra wake pins: PMU_IRQ=7 (LOW), BOOT=0 (LOW), DIO1=14 (HIGH), optional BHI260_INT=8 (HIGH)
+        u = ultra_mod.TWatchUltra()
+        u._pmu_irq_pin = _TrackingPin(7, value=1)
+        u.boot_btn = _TrackingPin(0, value=1)
+        u.imu = types.SimpleNamespace(ready=True, irq=_TrackingPin(8, value=0))
+        dio1_u = _TrackingPin(14, value=0)
+        pins_no_wrist = [(p.pin_id, lvl) for p, lvl in u.get_pm_wake_pins(dio1_u, wrist_wake=False)]
+        self.assertEqual(pins_no_wrist, [(7, 0), (0, 0), (14, 1)])
+        pins_wrist = [(p.pin_id, lvl) for p, lvl in u.get_pm_wake_pins(dio1_u, wrist_wake=True)]
+        self.assertEqual(pins_wrist, [(7, 0), (0, 0), (14, 1), (8, 1)])
+
+        # S3 wake pins: PMU_IRQ=21 (LOW), DIO1=9 (HIGH)
+        s = s3_mod.TWatchS3()
+        s._pmu_irq_pin = _TrackingPin(21, value=1)
+        dio1_s = _TrackingPin(9, value=0)
+        pins_s3 = [(p.pin_id, lvl) for p, lvl in s.get_pm_wake_pins(dio1_s, wrist_wake=True)]
+        self.assertEqual(pins_s3, [(21, 0), (9, 1)])
+
+        # BLE low-power connection parameter negotiation uses esp32.ble_update_conn_params
+        upd_calls = []
+        fake_esp32 = types.ModuleType("esp32")
+        fake_esp32.ble_update_conn_params = lambda h, lo, hi, lat, to: (upd_calls.append((h, lo, hi, lat, to)) or 0)
+        orig_esp32 = sys.modules.get("esp32")
+        sys.modules["esp32"] = fake_esp32
+        try:
+            br = object.__new__(ble_mod.RNodeBLEBridge)
+            br._conn = 1
+            br._conn_params_low = None
+            br._apply_conn_params(True)
+            self.assertEqual(upd_calls[-1], (1, 60, 100, 4, 4000))
+            self.assertTrue(br._conn_params_low)
+            br._apply_conn_params(False)
+            self.assertEqual(upd_calls[-1], (1, 30, 45, 0, 4000))
+            self.assertFalse(br._conn_params_low)
+        finally:
+            if orig_esp32 is None:
+                sys.modules.pop("esp32", None)
+            else:
+                sys.modules["esp32"] = orig_esp32
 
 
 if __name__ == "__main__":

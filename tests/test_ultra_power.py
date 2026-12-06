@@ -115,9 +115,9 @@ class TestUltraPowerOptimizations(unittest.TestCase):
         # Active ADC mask only enables VBAT + TS + VBUS (0x07), not all 6 ADCs
         self.assertEqual(i2c.mem[(0x34, _REG_ADC_EN)], 0x07)
 
-        # Sleep ADC mask disables ALL ADCs (0x00 per LilyGoLib)
+        # Sleep ADC mask keeps VBAT ADC (0x01) on so AXP2101 E-Gauge tracks SoC continuously
         pmu.set_sleep_adcs(True)
-        self.assertEqual(i2c.mem[(0x34, _REG_ADC_EN)], 0x00)
+        self.assertEqual(i2c.mem[(0x34, _REG_ADC_EN)], 0x01)
         pmu.set_sleep_adcs(False)
         self.assertEqual(i2c.mem[(0x34, _REG_ADC_EN)], 0x07)
 
@@ -364,7 +364,7 @@ class TestUltraPowerOptimizations(unittest.TestCase):
             self.assertFalse(b._drv_enabled)
             self.assertEqual((b.io._out >> PIN_DRV_EN) & 1, 0)
             self.assertEqual(i2c.mem[(0x5A, _REG_MODE)], 0x40)
-            self.assertEqual(i2c.mem[(0x34, _REG_ADC_EN)], 0x00)
+            self.assertEqual(i2c.mem[(0x34, _REG_ADC_EN)], 0x01)
             self.assertEqual(i2c.mem[(0x34, _REG_LDO_ONOFF0)], 0x02 | 0x04 | 0x08)
             self.assertEqual(imu_events, ["resume", "reset"])
 
@@ -514,7 +514,7 @@ class TestUltraPowerOptimizations(unittest.TestCase):
             b.enter_sleep_hw(wrist_wake=True)
             self.assertFalse(b._drv_enabled)
             self.assertEqual(i2c.mem[(0x5A, _REG_MODE)], 0x40)
-            self.assertEqual(i2c.mem[(0x34, _REG_ADC_EN)], 0x00)
+            self.assertEqual(i2c.mem[(0x34, _REG_ADC_EN)], 0x01)
             self.assertEqual(i2c.mem[(0x38, 0xA5)], 0x01)  # FT6336U monitor mode
             # ALDO2 (backlight) and BLDO2 (DRV) OFF; ALDO3 (disp/touch) and ALDO4 (LoRa) ON
             self.assertEqual(i2c.mem[(0x34, _REG_LDO_ONOFF0)], 0x04 | 0x08)

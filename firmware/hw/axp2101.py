@@ -1,6 +1,7 @@
 """X-Powers AXP2101 PMU driver for LilyGO T-Watch Ultra (I2C 0x34)."""
 
 from micropython import const
+import time
 
 AXP2101_ADDR = const(0x34)
 
@@ -97,17 +98,20 @@ class AXP2101:
         ctrl = self._read8(_REG_GAUGE_CTRL)
         if ctrl & 0x10:
             return True  # Custom ROM table already enabled
-        # Reset gauge, enter parameter-write mode (bit 0: 0 -> 1), stream 128 bytes
+        # Reset gauge (10 ms pulse for 32 kHz E-Gauge logic), enter param-write mode, stream 128 bytes
         rg = self._read8(_REG_RESET_GAUGE)
         self._write8(_REG_RESET_GAUGE, rg | 0x04)
+        time.sleep_ms(10)
         self._write8(_REG_RESET_GAUGE, rg & ~0x04)
         self._write8(_REG_GAUGE_CTRL, ctrl & ~0x01)
         self._write8(_REG_GAUGE_CTRL, (ctrl & ~0x01) | 0x01)
         for b in params:
             self._write8(_REG_BAT_PARAMS, b)
-        # Switch to custom battery curve (bit 4 = 1) and reset gauge to apply
+        # Exit param-write mode, select SRAM curve (bit 4 = 1), and reset gauge to apply
+        self._write8(_REG_GAUGE_CTRL, ctrl & ~0x01)
         self._write8(_REG_GAUGE_CTRL, (ctrl & ~0x01) | 0x10)
         self._write8(_REG_RESET_GAUGE, rg | 0x04)
+        time.sleep_ms(10)
         self._write8(_REG_RESET_GAUGE, rg & ~0x04)
         return True
 
@@ -159,8 +163,8 @@ class AXP2101:
         self._write8(_REG_LDO_ONOFF0, 0x02 | 0x04)
 
     def set_sleep_adcs(self, asleep):
-        """Disable all AXP2101 ADCs while sleeping (0x00 per LilyGoLib) vs active 0x07."""
-        self._write8(_REG_ADC_EN, 0x00 if asleep else 0x07)
+        """Gate TS/VBUS ADCs off on battery sleep (0x01 keeps VBAT ADC on so E-Gauge tracks SoC)."""
+        self._write8(_REG_ADC_EN, 0x01 if asleep else 0x07)
 
     def ensure_ultra_sleep_rails(self, keep_imu=False, keep_gnss=False):
         """Force all unused T-Watch Ultra DCDC/LDO rails OFF.

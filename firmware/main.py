@@ -115,26 +115,10 @@ class WatchApp:
             self._wake_flag.set()
 
     def _refresh_battery(self):
-        # If sleeping on battery with ADCs disabled (0x00), briefly enable VBAT ADC (0x01)
-        re_gate = False
-        if self._screen_asleep and not self.state.usb_power and self.board.pmu is not None:
-            try:
-                self.board.pmu._write8(0x30, 0x01)
-                time.sleep_ms(15)
-                re_gate = True
-            except Exception:
-                pass
-        try:
-            self.state.bat_pct = self.board.pmu.battery_percent()
-            self.state.bat_mv = self.board.pmu.battery_mv()
-            self.state.charging = self.board.pmu.is_charging()
-            self.state.usb_power = self.board.pmu.is_vbus_in()
-        finally:
-            if re_gate:
-                try:
-                    self.board.pmu.set_sleep_adcs(True)
-                except Exception:
-                    pass
+        self.state.bat_pct = self.board.pmu.battery_percent()
+        self.state.bat_mv = self.board.pmu.battery_mv()
+        self.state.charging = self.board.pmu.is_charging()
+        self.state.usb_power = self.board.pmu.is_vbus_in()
         if self.ble is not None:
             self.ble.send_battery_stat()
 

@@ -181,6 +181,19 @@ class WatchApp:
         if self.state.chimes_on and self.board.speaker is not None:
             self.board.speaker.play_alert(self.state.theme)
 
+    def _manual_announce(self, now, toast_ms=2200):
+        ok = False
+        try:
+            ok = bool(self.lxmf.announce())
+        except Exception as e:
+            print("Announce error:", e)
+        self.state.toast = (
+            "ANNOUNCE",
+            "Sent on LoRa" if ok else "TX Failed",
+            time.ticks_add(now, toast_ms),
+        )
+        self.state.dirty = True
+
     def _on_lxmf_message(self, message):
         src = _hex(message.source_hash)[:10] if getattr(message, "source_hash", None) else "unknown"
         title = getattr(message, "title_as_string", lambda: "")() if hasattr(message, "title_as_string") else ""
@@ -440,12 +453,7 @@ class WatchApp:
             elif btn == "boot_long":
                 self._touch_activity()
                 self._feedback_tap()
-                try:
-                    self.lxmf.announce()
-                except Exception:
-                    pass
-                self.state.toast = ("ANNOUNCE", "Sent on LoRa", time.ticks_add(now, 2500))
-                self.state.dirty = True
+                self._manual_announce(now, toast_ms=2500)
 
             # Poll capacitive touch when screen is awake
             if not self._screen_asleep and self.board.touch is not None:
@@ -534,12 +542,7 @@ class WatchApp:
                                 self._feedback_tap()
                             elif act == "announce":
                                 self._feedback_tap()
-                                try:
-                                    self.lxmf.announce()
-                                except Exception:
-                                    pass
-                                self.state.toast = ("ANNOUNCE", "Sent on LoRa", time.ticks_add(now, 2200))
-                                self.state.dirty = True
+                                self._manual_announce(now, toast_ms=2200)
                             elif act == "gps_sync" and self.board.HAS_GNSS:
                                 self._feedback_tap()
                                 self.state.toast = ("GPS SYNC", "Searching...", time.ticks_add(now, 2500))

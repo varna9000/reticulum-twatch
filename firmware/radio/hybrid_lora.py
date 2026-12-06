@@ -37,7 +37,9 @@ class HybridLoRaInterface(LoRaInterface):
             self._state.dirty = True
         self._setup_dio1_irq()
 
-    def _on_dio1(self, pin):
+    def _on_dio1(self, pin=None):
+        if getattr(self._modem, "_tx", False):
+            return
         self._rx_pending = True
         if self._rx_flag is not None:
             self._rx_flag.set()
@@ -50,8 +52,18 @@ class HybridLoRaInterface(LoRaInterface):
 
     def _setup_dio1_irq(self):
         try:
-            self._dio1_irq_pin = Pin(self._dio1_pin, Pin.IN)
-            self._dio1_irq_pin.irq(trigger=Pin.IRQ_RISING, handler=self._on_dio1)
+            # Hook into lora-sx126x's existing _radio_isr instead of replacing dio1.irq(),
+            # so SyncModem.send() still wakes immediately on TX_DONE via irq_triggered().
+            if (
+                self._modem is not None
+                and hasattr(self._modem, "set_irq_callback")
+                and getattr(self._modem, "_dio1", None) is not None
+            ):
+                self._dio1_irq_pin = self._modem._dio1
+                self._modem.set_irq_callback(self._on_dio1)
+            else:
+                self._dio1_irq_pin = Pin(self._dio1_pin, Pin.IN)
+                self._dio1_irq_pin.irq(trigger=Pin.IRQ_RISING, handler=self._on_dio1)
         except Exception as e:
             print("DIO1 IRQ setup skipped:", e)
             self._dio1_irq_pin = None

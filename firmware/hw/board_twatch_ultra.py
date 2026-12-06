@@ -389,6 +389,8 @@ class TWatchUltra:
                 return "pwr_short"
             if ev == "long":
                 return "pwr_long"
+            if ev in ("vbus_insert", "vbus_remove"):
+                return ev
 
         # Only run polling fallback if hardware BOOT IRQ is unavailable
         if not self._boot_irq_ok:

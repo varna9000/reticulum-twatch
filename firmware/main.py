@@ -425,13 +425,34 @@ class WatchApp:
                 if self.board.imu.poll_wrist_wake():
                     self._touch_activity()
 
-            # Poll buttons (PWR + BOOT)
+            # Poll buttons (PWR + BOOT) and AXP2101 USB plug/unplug events
             btn = self.board.poll_button()
             if btn in ("pwr_short", "boot_short"):
                 if self._screen_asleep:
                     self._touch_activity()
                 else:
                     self._sleep_screen()
+            elif btn == "vbus_insert":
+                if self._screen_asleep:
+                    self._touch_activity()
+                else:
+                    self._refresh_battery()
+                    self.state.dirty = True
+                self._feedback_tap()
+                last_bat_ms = now
+            elif btn == "vbus_remove":
+                self._refresh_battery()
+                last_bat_ms = now
+                if self._screen_asleep:
+                    try:
+                        self.board.pmu.set_sleep_adcs(not self.state.usb_power)
+                        self.board.pmu.clear_irqs()
+                        self.board._pmu_irq_pending = False
+                    except Exception:
+                        pass
+                    self._apply_pm(asleep=True)
+                else:
+                    self.state.dirty = True
             elif btn == "boot_long":
                 self._touch_activity()
                 self._feedback_tap()
@@ -541,13 +562,14 @@ class WatchApp:
                                 self.state.dirty = True
                                 asyncio.create_task(self._run_gnss_sync())
 
-            # Refresh battery: every 10 s awake, 120 s asleep+BLE connected, skipped asleep+disconnected
+            # Refresh battery: every 2 s awake (dirty only on change), 120 s asleep+BLE connected
             if not self._screen_asleep or self.state.ble_connected:
-                bat_period = 120_000 if self._screen_asleep else 10_000
+                bat_period = 120_000 if self._screen_asleep else 2_000
                 if time.ticks_diff(now, last_bat_ms) >= bat_period:
                     last_bat_ms = now
+                    prev_bat = (self.state.bat_pct, self.state.charging, self.state.usb_power)
                     self._refresh_battery()
-                    if not self._screen_asleep:
+                    if not self._screen_asleep and (self.state.bat_pct, self.state.charging, self.state.usb_power) != prev_bat:
                         self.state.dirty = True
 
             # Auto-sleep AMOLED directly when idle timeout expires (no intermediate dim step)

@@ -298,6 +298,8 @@ class TWatchS3:
                 return "pwr_short"
             if ev == "long":
                 return "pwr_long"
+            if ev in ("vbus_insert", "vbus_remove"):
+                return ev
         return None
 
     def lora_board_config(self):

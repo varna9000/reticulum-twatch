@@ -135,6 +135,15 @@ class TestUltraPowerOptimizations(unittest.TestCase):
         pmu.ensure_ultra_sleep_rails(keep_imu=False, keep_gnss=True)
         self.assertEqual(i2c.mem[(0x34, _REG_LDO_ONOFF0)], 0x02 | 0x04 | 0x10)
 
+        # Verify VBUS insert/remove IRQs are enabled and reported by poll_pwr_button()
+        from hw.axp2101 import _REG_IRQ_EN1, _REG_IRQ_STAT1, IRQ1_VBUS_INSERT, IRQ1_VBUS_REMOVE
+        self.assertEqual(i2c.mem[(0x34, _REG_IRQ_EN1)] & (IRQ1_VBUS_INSERT | IRQ1_VBUS_REMOVE),
+                         IRQ1_VBUS_INSERT | IRQ1_VBUS_REMOVE)
+        i2c.mem[(0x34, _REG_IRQ_STAT1)] = IRQ1_VBUS_INSERT
+        self.assertEqual(pmu.poll_pwr_button(), "vbus_insert")
+        i2c.mem[(0x34, _REG_IRQ_STAT1)] = IRQ1_VBUS_REMOVE
+        self.assertEqual(pmu.poll_pwr_button(), "vbus_remove")
+
     def test_co5300_deep_standby_and_spi_deinit(self):
         import hw.co5300 as co5300_mod
         orig_spi = co5300_mod.SPI

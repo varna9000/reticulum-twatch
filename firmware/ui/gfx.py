@@ -426,7 +426,7 @@ def draw_battery_slim(fb, x, y, pct, charging=False, usb_power=False,
     fill_w = max(2, int((30 * max(0, min(100, pct))) / 100))
     fb.fill_rect(x + 3, y + 5, fill_w, 12, col)
     if plugged:
-        draw_bolt(fb, x + 13, y + 4, BLACK)
+        draw_bolt(fb, x - 14, y + 4, chg_col)
     draw_text(fb, "%3d%%" % pct, x + 44, y + 3, chg_col if plugged else text_col, 2)
 
 

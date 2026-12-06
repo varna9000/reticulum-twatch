@@ -61,9 +61,11 @@ LDO_MAP = {
     "DLDO1": (0x80, _REG_DLDO1_VOL),  # NFC
 }
 
-# IRQ1 bits for power key (POK)
-IRQ1_POK_SHORT = const(0x08)
-IRQ1_POK_LONG  = const(0x04)
+# IRQ1 bits for power key (POK) and USB VBUS plug/unplug
+IRQ1_POK_LONG    = const(0x04)
+IRQ1_POK_SHORT   = const(0x08)
+IRQ1_VBUS_REMOVE = const(0x40)
+IRQ1_VBUS_INSERT = const(0x80)
 
 
 class AXP2101:
@@ -137,9 +139,9 @@ class AXP2101:
             self.calibrate_gauge(ULTRA_BATTER_PARAMS)
         except OSError:
             pass
-        # Enable POK short/long press IRQs on IRQ1, disable noisy ones
+        # Enable POK short/long press + USB VBUS insert/remove IRQs on IRQ1
         self._write8(_REG_IRQ_EN0, 0x00)
-        self._write8(_REG_IRQ_EN1, IRQ1_POK_SHORT | IRQ1_POK_LONG)
+        self._write8(_REG_IRQ_EN1, IRQ1_POK_SHORT | IRQ1_POK_LONG | IRQ1_VBUS_INSERT | IRQ1_VBUS_REMOVE)
         self._write8(_REG_IRQ_EN2, 0x00)
         self.clear_irqs()
 
@@ -194,9 +196,9 @@ class AXP2101:
         self._write8(_REG_ICC_CHG, 0x04)
         self._write8(_REG_CV_CHG_VOL, 0x03)
         self._write8(_REG_ITERM_CHG, 0x11)
-        # Enable POK short/long press IRQs on IRQ1, disable noisy ones
+        # Enable POK short/long press + USB VBUS insert/remove IRQs on IRQ1
         self._write8(_REG_IRQ_EN0, 0x00)
-        self._write8(_REG_IRQ_EN1, IRQ1_POK_SHORT | IRQ1_POK_LONG)
+        self._write8(_REG_IRQ_EN1, IRQ1_POK_SHORT | IRQ1_POK_LONG | IRQ1_VBUS_INSERT | IRQ1_VBUS_REMOVE)
         self._write8(_REG_IRQ_EN2, 0x00)
         self.clear_irqs()
 
@@ -261,6 +263,10 @@ class AXP2101:
             return "long"
         if s1 & IRQ1_POK_SHORT:
             return "short"
+        if s1 & IRQ1_VBUS_INSERT:
+            return "vbus_insert"
+        if s1 & IRQ1_VBUS_REMOVE:
+            return "vbus_remove"
         return None
 
     def clear_irqs(self):

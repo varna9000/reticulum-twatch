@@ -123,6 +123,32 @@ class TestLoraAnnounce(unittest.TestCase):
             modem.fire_isr()
             self.assertTrue(iface._rx_pending)
             self.assertEqual(iface._rx_flag.sets, 1)
+
+            # Issue #3: identical BLE RNode LoRa config must NOT trigger reconfigure() or flash save
+            reconfigs = []
+            saves = []
+            iface.reconfigure = lambda p: reconfigs.append(dict(p))
+            state.save_lora_params = lambda *a: saves.append(a)
+            iface.apply_rnode_config({
+                "freq_khz": 868800.0,
+                "bw": "125",
+                "sf": 8,
+                "coding_rate": 5,
+                "tx_power": 14,
+            })
+            self.assertEqual(reconfigs, [])
+            self.assertEqual(saves, [])
+
+            # Different params DO trigger reconfigure() and save_lora_params()
+            iface.apply_rnode_config({
+                "freq_khz": 869555.92,
+                "bw": "62.5",
+                "sf": 8,
+                "coding_rate": 6,
+                "tx_power": 22,
+            })
+            self.assertEqual(len(reconfigs), 1)
+            self.assertEqual(len(saves), 1)
         finally:
             for mod_name, orig in saved.items():
                 if orig is None:

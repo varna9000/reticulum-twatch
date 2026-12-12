@@ -12,16 +12,47 @@ sys.modules["micropython"] = mp
 
 bt = types.ModuleType("bluetooth")
 bt.UUID = lambda s: s.encode() if isinstance(s, str) else s
+bt.FLAG_READ = 8
 bt.FLAG_WRITE = 1
 bt.FLAG_WRITE_NO_RESPONSE = 2
 bt.FLAG_NOTIFY = 4
 class _FakeBLE:
-    def active(self, *a): pass
-    def config(self, **kw): pass
-    def irq(self, cb): pass
-    def gatts_register_services(self, svcs): return ((1, 2),)
-    def gatts_set_buffer(self, *a): pass
-    def gap_advertise(self, *a, **kw): pass
+    def __init__(self):
+        self._active = False
+        self.calls = []
+        self._gatts_data = {}
+
+    def active(self, *a):
+        if not a:
+            return self._active
+        self.calls.append(("active", a[0]))
+        self._active = bool(a[0])
+        return self._active
+
+    def config(self, **kw):
+        self.calls.append(("config", kw))
+
+    def irq(self, cb):
+        self.calls.append(("irq", cb))
+        self._irq_cb = cb
+
+    def gatts_register_services(self, svcs):
+        self.calls.append(("gatts_register_services", len(svcs)))
+        if len(svcs) == 2:
+            return ((1, 2), (3,))
+        return ((1, 2),)
+
+    def gatts_set_buffer(self, *a):
+        self.calls.append(("gatts_set_buffer", a))
+
+    def gatts_read(self, handle):
+        return self._gatts_data.get(handle, b"")
+
+    def gap_advertise(self, *a, **kw):
+        self.calls.append(("gap_advertise", a, kw))
+
+    def gap_disconnect(self, conn):
+        self.calls.append(("gap_disconnect", conn))
 bt.BLE = _FakeBLE
 sys.modules["bluetooth"] = bt
 
@@ -152,6 +183,82 @@ class TestRNodeKISS(unittest.TestCase):
         self.assertEqual(self.bridge._cts_step, 4)
         self.bridge._irq(28, (1, True, False, True, 16))  # Encryption update -> retries read step 3
         self.assertEqual(self.bridge._cts_step, 3)
+
+    def test_stop_when_ble_never_activated_skips_nimble_calls(self):
+        # Regression test for GitHub Issue #1: calling gap_advertise(None) when ble.active() is
+        # False panics ESP32-S3 NimBLE on boot when ble_on=False.
+        br = RNodeBLEBridge(self.state)
+        self.assertFalse(br._ble.active())
+        br.stop()
+        names = [c[0] for c in br._ble.calls]
+        self.assertNotIn("gap_advertise", names)
+        self.assertNotIn("gap_disconnect", names)
+        self.assertNotIn("active", names)
+        self.assertFalse(br._enabled)
+
+        # When BLE IS active, stop() cleanly disables advertising and powers down the radio
+        br.start()
+        self.assertTrue(br._ble.active())
+        br._ble.calls.clear()
+        br.stop()
+        names = [c[0] for c in br._ble.calls]
+        self.assertIn("gap_advertise", names)
+        self.assertIn("active", names)
+        self.assertFalse(br._ble.active())
+
+    def test_start_registers_irq_before_active_and_exposes_local_cts(self):
+        # Regression test for GitHub Issues #2 & #3:
+        # 1. irq() must be registered BEFORE active(True) so NimBLE load_irk() can read/save IRK.
+        # 2. Local CTS (0x1805 / 0x2A2B) write updates _cts_raw cleanly for Android/GrapheneOS.
+        br = RNodeBLEBridge(self.state)
+        br.start()
+        names = [c[0] for c in br._ble.calls]
+        self.assertLess(names.index("irq"), names.index("active"))
+        self.assertEqual(br._cts_local_handle, 3)
+
+        # Writing Bluetooth SIG Current Time to local CTS characteristic queues _cts_raw
+        raw = struct.pack("<HBBBBBBBB", 2026, 12, 12, 11, 45, 30, 6, 0, 1)
+        br._ble._gatts_data[3] = raw
+        br._irq(3, (1, 3))  # _IRQ_GATTS_WRITE
+        self.assertEqual(br._cts_raw, raw)
+        self.assertEqual(parse_cts_current_time(br._cts_raw), (2026, 12, 12, 5, 11, 45, 30))
+
+        # Unencrypted CTS miss does NOT block post-encryption re-probe (iOS pairing flow),
+        # while a post-encryption miss suppresses any further re-probing.
+        br.on_local_time_sync = lambda *a: None
+        br._conn = 1
+        br._cts_svc = None
+        br._encrypted = False
+        br._cts_probed_enc = False
+        br._cts_step = 0
+        br._irq(10, (1, 0))  # _IRQ_GATTC_SERVICE_DONE while unencrypted
+        self.assertFalse(br._cts_probed_enc)
+        br._irq(28, (1, True, False, True, 16))  # Encrypted -> triggers 1 post-enc probe
+        self.assertEqual(br._cts_step, 1)
+        self.assertTrue(br._cts_probed_enc)
+        br._cts_step = 0
+        br._irq(10, (1, 0))  # Still missing after encryption -> no further retries
+        br._irq(28, (1, True, False, True, 16))
+        self.assertEqual(br._cts_step, 0)
+
+    def test_save_bonds_preserves_local_irk(self):
+        # Local IRK (sec_type=10) must never be evicted when >16 peer bond entries accumulate
+        br = RNodeBLEBridge(self.state)
+        br._bonds = [(10, b"irk", b"\x11" * 16)] + [
+            (1, bytes([i]), bytes([i]) * 8) for i in range(20)
+        ]
+        # Redirect path temporarily via monkeypatch
+        import radio.rnode_ble as ble_mod
+        import tempfile, os
+        orig = ble_mod._BONDS_PATH
+        with tempfile.TemporaryDirectory() as td:
+            ble_mod._BONDS_PATH = os.path.join(td, "ble_bonds.json")
+            try:
+                br._save_bonds()
+                self.assertTrue(any(t == 10 and k == b"irk" for t, k, _ in br._bonds))
+                self.assertEqual(len(br._bonds), 17)
+            finally:
+                ble_mod._BONDS_PATH = orig
 
 
 if __name__ == "__main__":

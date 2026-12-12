@@ -140,24 +140,27 @@ async def sync_clock_once(board, state, tz_offset_hours=0, timeout_s=90):
     state.gnss_active = True
     state.gnss_sats = 0
     state.dirty = True
-    board.pmu.set_ldo("BLDO1", 3300, True)
-    await asyncio.sleep_ms(200)
 
-    # Use UART2 RX-only (GPIO44) so GPIO43/UART0 console & USB-Serial/JTAG stdin stay undisturbed
-    uart = UART(
-        2,
-        baudrate=GNSS_BAUD,
-        rx=Pin(GNSS_RX_PIN),
-        timeout=0,
-        timeout_char=5,
-        rxbuf=1024,
-    )
+    uart = None
     buf = b""
     deadline = time.ticks_add(time.ticks_ms(), int(timeout_s * 1000))
     synced = False
     gsv_by_talker = {}
 
     try:
+        board.pmu.set_ldo("BLDO1", 3300, True)
+        await asyncio.sleep_ms(200)
+        # Use UART1 with explicit TX=43/RX=44 (UART2 fails with ESP_FAIL on ESP32-S3, and
+        # omitting tx= would claim default UART1 TX GPIO10 which is SPK_WCLK on Ultra).
+        uart = UART(
+            1,
+            baudrate=GNSS_BAUD,
+            tx=Pin(GNSS_TX_PIN),
+            rx=Pin(GNSS_RX_PIN),
+            timeout=0,
+            timeout_char=5,
+            rxbuf=1024,
+        )
         while time.ticks_diff(deadline, time.ticks_ms()) > 0:
             raw = uart.read()
             if raw:
@@ -218,13 +221,14 @@ async def sync_clock_once(board, state, tz_offset_hours=0, timeout_s=90):
                 break
             await asyncio.sleep_ms(250)
     finally:
-        try:
-            uart.deinit()
-        except Exception:
-            pass
+        if uart is not None:
+            try:
+                uart.deinit()
+            except Exception:
+                pass
         board.pmu.set_ldo("BLDO1", 3300, False)
         # Release GNSS pins to high-Z so ESP32 never back-feeds unpowered MIA-M10Q
-        for p in (GNSS_RX_PIN, 13):
+        for p in (GNSS_TX_PIN, GNSS_RX_PIN, 13):
             try:
                 Pin(p, Pin.IN)
             except Exception:

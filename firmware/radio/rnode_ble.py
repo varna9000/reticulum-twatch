@@ -19,9 +19,14 @@ _NUS_TX   = (bluetooth.UUID("6E400003-B5A3-F393-E0A9-E50E24DCCA9E"),
              bluetooth.FLAG_NOTIFY)
 _NUS_SVC  = (_NUS_UUID, (_NUS_TX, _NUS_RX))
 
-# Standard Bluetooth Current Time Service (natively exposed by iOS & CTS-enabled phones)
-_CTS_SVC_UUID  = bluetooth.UUID(0x1805)
-_CTS_TIME_UUID = bluetooth.UUID(0x2A2B)
+# Standard Bluetooth Current Time Service (0x1805 / 0x2A2B)
+# - Client role: auto-reads from iOS & CTS-enabled phones
+# - Server role: allows Android/GrapheneOS tools (nRF Connect, Gadgetbridge, scripts) to write local time
+_CTS_SVC_UUID   = bluetooth.UUID(0x1805)
+_CTS_TIME_UUID  = bluetooth.UUID(0x2A2B)
+_CTS_FLAG_READ  = getattr(bluetooth, "FLAG_READ", 0x0002)
+_CTS_LOCAL_CHAR = (_CTS_TIME_UUID, _CTS_FLAG_READ | bluetooth.FLAG_WRITE | bluetooth.FLAG_WRITE_NO_RESPONSE)
+_CTS_LOCAL_SVC  = (_CTS_SVC_UUID, (_CTS_LOCAL_CHAR,))
 
 # BLE IRQ events
 _IRQ_CENTRAL_CONNECT             = const(1)
@@ -157,6 +162,7 @@ class RNodeBLEBridge:
         self._mtu = 23
         self._tx_handle = None
         self._rx_handle = None
+        self._cts_local_handle = None
 
         # BLE Current Time Service (0x1805 / 0x2A2B) client discovery state
         self._cts_step = 0       # 0=idle, 1=discover_svc, 2=discover_char, 3=read, 4=pair
@@ -166,6 +172,8 @@ class RNodeBLEBridge:
         self._cts_raw = None
         self._cts_retry_on_enc = False
         self._cts_paired_tried = False
+        self._cts_probed_enc = False
+        self._encrypted = False
 
         # Persistent NimBLE bonding secrets: list of (sec_type:int, key:bytes, val:bytes)
         self._bonds = []
@@ -219,9 +227,14 @@ class RNodeBLEBridge:
     def _save_bonds(self):
         self._bonds_dirty = False
         try:
+            # Always keep local IRK (sec_type == 10) plus the 16 most recent peer secrets
+            irks = [b for b in self._bonds if b[0] == 10]
+            peers = [b for b in self._bonds if b[0] != 10][-16:]
+            keep = irks + peers
+            self._bonds = keep
             items = [
                 [t, binascii.hexlify(k).decode("ascii"), binascii.hexlify(v).decode("ascii")]
-                for (t, k, v) in self._bonds[-16:]
+                for (t, k, v) in keep
             ]
             with open(_BONDS_PATH, "w") as f:
                 json.dump(items, f)
@@ -229,7 +242,12 @@ class RNodeBLEBridge:
             pass
 
     def start(self):
+        # Register IRQ handler BEFORE active(True) so NimBLE's sync_cb()/load_irk()
+        # can read & persist our IRK via _IRQ_GET_SECRET/_IRQ_SET_SECRET on boot.
+        self._ble.irq(self._irq)
         self._ble.active(True)
+        if self._bonds_dirty:
+            self._save_bonds()
         try:
             self._ble.config(gap_name=self.name, mtu=512)
         except Exception:
@@ -243,8 +261,9 @@ class RNodeBLEBridge:
         except Exception:
             pass
 
-        self._ble.irq(self._irq)
-        ((self._tx_handle, self._rx_handle),) = self._ble.gatts_register_services((_NUS_SVC,))
+        handles = self._ble.gatts_register_services((_NUS_SVC, _CTS_LOCAL_SVC))
+        self._tx_handle, self._rx_handle = handles[0]
+        self._cts_local_handle = handles[1][0] if len(handles) > 1 and handles[1] else None
         # Re-apply gap_name AFTER gatts_register_services() because NimBLE's ble_svc_gap_init()
         # resets the GATT Device Name (0x2A00) back to "MPY ESP32" (which iOS caches on bonding).
         try:
@@ -254,6 +273,8 @@ class RNodeBLEBridge:
         try:
             self._ble.gatts_set_buffer(self._rx_handle, 512, True)
             self._ble.gatts_set_buffer(self._tx_handle, 512, False)
+            if self._cts_local_handle is not None:
+                self._ble.gatts_set_buffer(self._cts_local_handle, 16, False)
         except Exception:
             pass
 
@@ -265,20 +286,30 @@ class RNodeBLEBridge:
         """Completely power down ESP32-S3 BLE controller & radio (0 mA, enables lightsleep)."""
         self._enabled = False
         self._adv_pending = False
-        if self._conn is not None:
+        # Guard NimBLE calls on active(): calling gap_advertise(None) when NimBLE was never
+        # activated on this boot panics ESP32-S3 (NULL ble_hs_lock mutex in mp_bluetooth_gap_advertise_stop).
+        was_active = False
+        try:
+            was_active = bool(self._ble.active())
+        except Exception:
+            was_active = False
+        if was_active:
+            if self._conn is not None:
+                try:
+                    self._ble.gap_disconnect(self._conn)
+                except Exception:
+                    pass
+                self._conn = None
             try:
-                self._ble.gap_disconnect(self._conn)
+                self._ble.gap_advertise(None)
             except Exception:
                 pass
+            try:
+                self._ble.active(False)
+            except Exception:
+                pass
+        else:
             self._conn = None
-        try:
-            self._ble.gap_advertise(None)
-        except Exception:
-            pass
-        try:
-            self._ble.active(False)
-        except Exception:
-            pass
         self.radio_state = RADIO_STATE_OFF
         self.state.ble_connected = False
         self.state.ble_radio_on = False
@@ -349,10 +380,13 @@ class RNodeBLEBridge:
             self._cts_raw = None
             self._cts_retry_on_enc = False
             self._cts_paired_tried = False
+            self._cts_probed_enc = False
+            self._encrypted = False
             self._cts_step = 1 if self.on_local_time_sync is not None else 0
-            self._cts_ready_ms = time.ticks_add(time.ticks_ms(), 1200)
+            # Let RNode GATT discovery, MTU=512, and initial KISS config finish first
+            self._cts_ready_ms = time.ticks_add(time.ticks_ms(), 4500)
             self._conn_params_low = None
-            self._conn_pm_ready_ms = time.ticks_add(time.ticks_ms(), 3500)
+            self._conn_pm_ready_ms = time.ticks_add(time.ticks_ms(), 6000)
             self.state.ble_connected = True
             self.state.pairing_pin = None
             self.state.dirty = True
@@ -368,6 +402,8 @@ class RNodeBLEBridge:
             self._cts_val_handle = None
             self._cts_raw = None
             self._cts_retry_on_enc = False
+            self._cts_probed_enc = False
+            self._encrypted = False
             self.radio_state = RADIO_STATE_OFF
             self.state.ble_connected = False
             self.state.ble_radio_on = False
@@ -383,15 +419,25 @@ class RNodeBLEBridge:
                 if chunk:
                     self._rx_chunks.append(bytes(chunk))
                     self._signal()
+            elif self._cts_local_handle is not None and value_handle == self._cts_local_handle:
+                raw_cts = self._ble.gatts_read(self._cts_local_handle)
+                if raw_cts:
+                    self._cts_raw = bytes(raw_cts)
+                    self._signal()
         elif event == _IRQ_GATTC_SERVICE_RESULT:
             conn_handle, start_handle, end_handle, uuid = data
             if conn_handle == self._conn and uuid == _CTS_SVC_UUID:
                 self._cts_svc = (start_handle, end_handle)
         elif event == _IRQ_GATTC_SERVICE_DONE:
             conn_handle, status = data
-            if conn_handle == self._conn and self._cts_svc is not None:
-                self._cts_step = 2
-                self._signal()
+            if conn_handle == self._conn:
+                if self._cts_svc is not None:
+                    self._cts_step = 2
+                    self._signal()
+                else:
+                    if self._encrypted:
+                        self._cts_probed_enc = True
+                    print("BLE CTS: peer has no 0x1805 service (use GPS SYNC, CTS write, or KISS CMD_TIME)")
         elif event == _IRQ_GATTC_CHARACTERISTIC_RESULT:
             conn_handle, def_handle, value_handle, properties, uuid = data
             if conn_handle == self._conn and uuid == _CTS_TIME_UUID:
@@ -418,15 +464,20 @@ class RNodeBLEBridge:
         elif event == _IRQ_ENCRYPTION_UPDATE:
             conn_handle, encrypted, authenticated, bonded, key_size = data
             print("BLE ENC conn=%d enc=%s bond=%s" % (conn_handle, encrypted, bonded))
-            if conn_handle == self._conn and encrypted:
-                if self._cts_retry_on_enc and self._cts_val_handle is not None:
-                    self._cts_retry_on_enc = False
-                    self._cts_step = 3
-                    self._signal()
-                elif self._cts_svc is None and self.on_local_time_sync is not None:
-                    self._cts_step = 1
-                    self._cts_ready_ms = time.ticks_ms()
-                    self._signal()
+            if conn_handle == self._conn:
+                self._encrypted = bool(encrypted)
+                if encrypted:
+                    if self._cts_retry_on_enc and self._cts_val_handle is not None:
+                        self._cts_retry_on_enc = False
+                        self._cts_step = 3
+                        self._signal()
+                    elif not self._cts_probed_enc and self._cts_svc is None and self.on_local_time_sync is not None:
+                        self._cts_probed_enc = True
+                        self._cts_step = 1
+                        self._cts_ready_ms = time.ticks_add(time.ticks_ms(), 1500)
+                        self._signal()
+                else:
+                    print("BLE ENC failed (stale bond? forget & re-pair on phone)")
         elif event == _IRQ_GET_SECRET:
             sec_type, index, key = data
             key_b = bytes(key) if key else b""
@@ -586,6 +637,10 @@ class RNodeBLEBridge:
                 if self._pending_cfg and self.on_radio_config:
                     self.on_radio_config(dict(self._pending_cfg))
                     self._pending_cfg.clear()
+                # Keep fast BLE conn params briefly so initial phone announces finish before LP switch
+                pm_min = time.ticks_add(time.ticks_ms(), 2500)
+                if time.ticks_diff(pm_min, self._conn_pm_ready_ms) > 0:
+                    self._conn_pm_ready_ms = pm_min
                 self.queue_frame(kiss_frame(CMD_RADIO_STATE, bytes((RADIO_STATE_ON,))))
                 self.send_battery_stat()
             else:

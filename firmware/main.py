@@ -547,7 +547,7 @@ class WatchApp:
                                 self._feedback_tap()
                                 self.state.toast = ("GPS SYNC", "Searching...", time.ticks_add(now, 2500))
                                 self.state.dirty = True
-                                asyncio.create_task(self._run_gnss_sync())
+                                asyncio.create_task(self._run_gnss_sync(manual=True))
 
             # Refresh battery: every 2 s awake (dirty only on change), 120 s asleep+BLE connected
             if not self._screen_asleep or self.state.ble_connected:
@@ -678,22 +678,41 @@ class WatchApp:
                     print("Announce error:", e)
                 await asyncio.sleep(config.ANNOUNCE_INTERVAL_S)
 
-    async def _run_gnss_sync(self):
+    async def _run_gnss_sync(self, manual=False):
         if not self.board.HAS_GNSS or sync_clock_once is None or getattr(self, "_gnss_busy", False):
             return
         self._gnss_busy = True
+        self.state.gnss_active = True
+        # If screen already fell asleep before boot GNSS started, disable light sleep so UART1 RX never drops bytes
+        if self._screen_asleep:
+            self._apply_pm(asleep=True)
+        synced = False
         try:
-            await sync_clock_once(
+            base_timeout = getattr(config, "GNSS_SYNC_TIMEOUT_S", 90)
+            timeout_s = max(150, base_timeout) if manual else base_timeout
+            synced = await sync_clock_once(
                 self.board,
                 self.state,
                 tz_offset_hours=self.state.effective_tz_offset_hours(getattr(config, "TZ_OFFSET_HOURS", 2)),
-                timeout_s=getattr(config, "GNSS_SYNC_TIMEOUT_S", 90),
+                timeout_s=timeout_s,
             )
+            if manual and not synced:
+                self.state.toast = (
+                    "GPS SYNC",
+                    "No fix %d sat" % self.state.gnss_sats,
+                    time.ticks_add(time.ticks_ms(), 3000),
+                )
+                self.state.dirty = True
         except Exception as e:
             print("GNSS sync error:", e)
             self.board.pmu.set_ldo("BLDO1", 3300, False)
+            if manual:
+                self.state.toast = ("GPS SYNC", "Sync error", time.ticks_add(time.ticks_ms(), 3000))
+                self.state.dirty = True
         finally:
             self._gnss_busy = False
+            self.state.gnss_active = False
+            self.state.dirty = True
             # If screen fell asleep during GNSS sync, re-gate DRV2605 (buzz_click), BLDO1, & re-engage PM
             if self._screen_asleep:
                 self.board.enter_sleep_hw(

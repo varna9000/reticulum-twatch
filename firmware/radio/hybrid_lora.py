@@ -108,8 +108,31 @@ class HybridLoRaInterface(LoRaInterface):
         if self._loopback:
             super().process_incoming(data)
 
+    def _params_unchanged(self, params):
+        """Return True if all provided LoRa params already match the active radio config."""
+        if not params:
+            return True
+        if "freq_khz" in params and abs(float(params["freq_khz"]) - float(self._freq_khz)) >= 0.01:
+            return False
+        if "bw" in params:
+            try:
+                if abs(float(params["bw"]) - float(self._bw)) >= 0.01:
+                    return False
+            except ValueError:
+                if str(params["bw"]) != str(self._bw):
+                    return False
+        if "sf" in params and int(params["sf"]) != int(self._sf):
+            return False
+        if "coding_rate" in params and int(params["coding_rate"]) != int(self._coding_rate):
+            return False
+        if "tx_power" in params and int(params["tx_power"]) != int(self._tx_power):
+            return False
+        return True
+
     def apply_rnode_config(self, params):
         """Apply live radio parameter updates requested by the phone over BLE KISS and persist."""
+        if self._params_unchanged(params):
+            return
         try:
             self.reconfigure(params)
         except Exception as e:
